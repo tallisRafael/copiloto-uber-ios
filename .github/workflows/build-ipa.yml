@@ -8,15 +8,15 @@ on:
 jobs:
   build-ipa:
     name: Compilar Copiloto Uber iOS (.ipa) na Nuvem
-    runs-on: macos-latest
+    runs-on: macos-15-intel
 
     steps:
       - name: 1. Baixar código do projeto
         uses: actions/checkout@v4
 
-      - name: 2. Instalar XcodeGen e gerar projeto Xcode (.xcodeproj) automaticamente
+      - name: 2. Gerar projeto Xcode (.xcodeproj) automaticamente
         run: |
-          brew install xcodegen
+          command -v xcodegen || brew install xcodegen
           xcodegen generate
 
       - name: 3. Compilar App Principal + Extensão ReplayKit (Sem exigir conta Apple paga)
