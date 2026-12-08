@@ -94,12 +94,15 @@ enum SharedConstants {
     }
 }
 
-/// Servidor UDP Loopback ultra-leve que roda no App Principal escutando `127.0.0.1:45829`
+/// Servidor UDP Loopback ultra-leve que roda no App Principal escutando `127.0.0.1:45829`.
+/// Inclui fechamento limpo de socket e reinício automático caso o iOS suspenda ou derrube o descritor em background.
 final class LocalOCRReceiver {
     static let shared = LocalOCRReceiver()
     
+    private let stateLock = NSLock()
     private var socketFD: Int32 = -1
     private var isRunning = false
+    private var shouldKeepListening = false
     private let listenQueue = DispatchQueue(label: "com.seuapp.uberhelper.udpReceiver", qos: .userInteractive)
     
     var onTextReceived: ((String) -> Void)?
@@ -107,54 +110,99 @@ final class LocalOCRReceiver {
     private init() {}
     
     func startListening() {
-        guard !isRunning else { return }
+        stateLock.lock()
+        shouldKeepListening = true
+        if isRunning {
+            stateLock.unlock()
+            return
+        }
         isRunning = true
+        stateLock.unlock()
         
         listenQueue.async { [weak self] in
-            guard let self = self else { return }
-            let fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
-            guard fd >= 0 else {
-                self.isRunning = false
-                return
+            self?.runReceiveLoop()
+        }
+    }
+    
+    func stopListening() {
+        stateLock.lock()
+        shouldKeepListening = false
+        let fdToClose = socketFD
+        socketFD = -1
+        isRunning = false
+        stateLock.unlock()
+        
+        if fdToClose >= 0 {
+            shutdown(fdToClose, SHUT_RDWR)
+            close(fdToClose)
+        }
+    }
+    
+    private func runReceiveLoop() {
+        defer {
+            stateLock.lock()
+            let fdToClose = socketFD
+            socketFD = -1
+            isRunning = false
+            let shouldRestart = shouldKeepListening
+            stateLock.unlock()
+            
+            if fdToClose >= 0 {
+                close(fdToClose)
             }
-            self.socketFD = fd
             
-            var reuse: Int32 = 1
-            setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
-            setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &reuse, socklen_t(MemoryLayout<Int32>.size))
-            
-            var addr = sockaddr_in()
-            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-            addr.sin_family = sa_family_t(AF_INET)
-            addr.sin_port = SharedConstants.loopbackPort.bigEndian
-            addr.sin_addr.s_addr = inet_addr("127.0.0.1")
-            
-            let bindResult = withUnsafePointer(to: &addr) { addrPtr in
-                addrPtr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockaddrPtr in
-                    bind(fd, sockaddrPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
+            if shouldRestart {
+                listenQueue.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+                    self?.startListening()
                 }
             }
-            
-            guard bindResult == 0 else {
-                close(fd)
-                self.socketFD = -1
-                self.isRunning = false
-                return
+        }
+        
+        let fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+        guard fd >= 0 else { return }
+        
+        stateLock.lock()
+        socketFD = fd
+        stateLock.unlock()
+        
+        var reuse: Int32 = 1
+        // Usa apenas SO_REUSEADDR (evita SO_REUSEPORT dividir datagramas entre sockets)
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
+        
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = SharedConstants.loopbackPort.bigEndian
+        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+        
+        let bindResult = withUnsafePointer(to: &addr) { addrPtr in
+            addrPtr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockaddrPtr in
+                bind(fd, sockaddrPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
             }
+        }
+        
+        guard bindResult == 0 else { return }
+        
+        var buffer = [UInt8](repeating: 0, count: 16384)
+        while true {
+            stateLock.lock()
+            let keepGoing = shouldKeepListening && isRunning
+            stateLock.unlock()
+            if !keepGoing { break }
             
-            var buffer = [UInt8](repeating: 0, count: 16384)
-            while self.isRunning {
-                let bytesRead = recv(fd, &buffer, buffer.count - 1, 0)
-                if bytesRead > 0 {
-                    let data = Data(bytes: buffer, count: bytesRead)
-                    if let message = String(data: data, encoding: .utf8), !message.isEmpty {
-                        DispatchQueue.main.async {
-                            self.onTextReceived?(message)
-                        }
+            let bytesRead = recv(fd, &buffer, buffer.count - 1, 0)
+            if bytesRead > 0 {
+                let data = Data(bytes: buffer, count: bytesRead)
+                if let message = String(data: data, encoding: .utf8), !message.isEmpty {
+                    DispatchQueue.main.async {
+                        self.onTextReceived?(message)
                     }
-                } else if bytesRead < 0 {
-                    break
                 }
+            } else if bytesRead < 0 {
+                if errno == EINTR { continue }
+                break
+            } else {
+                break
             }
         }
     }

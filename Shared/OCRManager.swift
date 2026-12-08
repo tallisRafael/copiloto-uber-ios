@@ -25,8 +25,9 @@ final class OCRManager {
     private let activeCardInterval: CFAbsoluteTime = 0.35
     private let idleMonitoringInterval: CFAbsoluteTime = 0.55
     
-    /// Deduplicação de IPC: guarda o último texto enviado e quando foi enviado
+    /// Deduplicação de IPC: guarda o último texto/assinatura enviado e quando foi enviado
     private var lastPublishedText: String = ""
+    private var lastPublishedSignature: String = ""
     private var lastPublishedTime: CFAbsoluteTime = 0
     private let duplicateHeartbeatInterval: CFAbsoluteTime = 2.50
     
@@ -46,6 +47,7 @@ final class OCRManager {
         isProcessingFrame = false
         lastProcessedTime = 0
         lastPublishedText = ""
+        lastPublishedSignature = ""
         lastPublishedTime = 0
         consecutiveEmptyFrames = 0
         hadActiveCardOnScreen = false
@@ -87,7 +89,19 @@ final class OCRManager {
                     }
                     
                     let observations = (request.results as? [VNRecognizedTextObservation]) ?? []
-                    let recognizedLines = observations.compactMap { observation in
+                    
+                    // ORDENAÇÃO TOP-TO-BOTTOM, LEFT-TO-RIGHT (CRÍTICO):
+                    // O Vision não garante ordem visual. No sistema normalizado do Vision, Y=1 é topo e Y=0 é base.
+                    // Ordenar garante que a 1ª perna seja sempre Busca (embarque) e a 2ª seja sempre Viagem (destino).
+                    let sortedObservations = observations.sorted { lhs, rhs in
+                        let yDiff = lhs.boundingBox.midY - rhs.boundingBox.midY
+                        if abs(yDiff) > 0.018 {
+                            return lhs.boundingBox.midY > rhs.boundingBox.midY
+                        }
+                        return lhs.boundingBox.minX < rhs.boundingBox.minX
+                    }
+                    
+                    let recognizedLines = sortedObservations.compactMap { observation in
                         observation.topCandidates(1).first?.string
                     }
                     
@@ -96,9 +110,11 @@ final class OCRManager {
                     // evitando que o app leia a si mesmo em loop infinito e infle os números!
                     let filteredLines = recognizedLines.filter { line in
                         let up = line.uppercased()
-                        if up.contains("GANHO / KM") || up.contains("GANHO / HORA") || up.contains("LUCRO LIVRE") { return false }
-                        if up.contains("CILADA:") || up.contains("PERIGO:") || up.contains("CORRIDA TOP") || up.contains("BATE OS") { return false }
-                        if up.contains("LÍQ R$") || up.contains("LIQ R$") || up.contains("HOJE LÍQ") { return false }
+                        if up.contains("GANHO / KM") || up.contains("GANHO / HORA") || up.contains("LUCRO LIVRE") || up.contains("LÍQ / KM") { return false }
+                        if up.contains("R$ / KM") || up.contains("R$ / HORA") || up.contains("LUCRO LÍQ") || up.contains("LUCRO LIQ") { return false }
+                        if up.contains("CUSTO / KM") || up.contains("META VERDE") || up.contains("HOJE LÍQ") || up.contains("COMPENSA •") { return false }
+                        if up.contains("CILADA:") || up.contains("PERIGO:") || up.contains("ZONA DE RISCO") || up.contains("PREJUÍZO") { return false }
+                        if up.contains("LÍQ R$") || up.contains("LIQ R$") || up.contains("BUSCA LONGA") { return false }
                         if up.contains("COPILOTO UBER") || up.contains("AGUARDANDO CORRIDA") { return false }
                         return true
                     }
@@ -106,8 +122,10 @@ final class OCRManager {
                     let fullText = filteredLines.joined(separator: "\n")
                     let lowerText = fullText.lowercased()
                     
-                    // Verifica se há um card de oferta de corrida na tela ("R$" + "km")
-                    let looksLikeRideCard = (fullText.contains("R$") || fullText.contains("RS")) && lowerText.contains("km")
+                    // Verifica se há um card de oferta de corrida na tela ("R$" + unidade de distância km ou m)
+                    let hasPrice = fullText.contains("R$") || fullText.contains("RS")
+                    let hasDistance = lowerText.contains("km") || lowerText.contains("krn") || (lowerText.range(of: #"\(\s*\d+\s*m\s*\)"#, options: .regularExpression) != nil)
+                    let looksLikeRideCard = hasPrice && hasDistance
                     
                     if looksLikeRideCard {
                         self.handleRecognizedCardText(fullText)
@@ -116,13 +134,13 @@ final class OCRManager {
                     }
                 }
                 
-                request.recognitionLevel = .accurate
+                // .fast + minimumTextHeight 0.02 mantém o consumo de RAM bem abaixo do teto de 50 MB da Broadcast Extension
+                request.recognitionLevel = .fast
                 request.usesLanguageCorrection = false
-                // Ignora textos minúsculos de nomes de ruas no mapa de fundo, focando nas letras do card (2x mais rápido e menos calor!)
-                request.minimumTextHeight = 0.018
+                request.minimumTextHeight = 0.02
                 request.recognitionLanguages = ["pt-BR", "en-US"]
-                // Foca apenas na metade inferior da tela onde o card da Uber sobe (ignora topo com notificações e PiP flutuante no topo)
-                request.regionOfInterest = CGRect(x: 0.0, y: 0.0, width: 1.0, height: 0.65)
+                // Foca nos 78% inferiores da tela onde o card da Uber sobe (ignora barra de status/banners no topo sem cortar o preço R$)
+                request.regionOfInterest = CGRect(x: 0.0, y: 0.0, width: 1.0, height: 0.78)
                 
                 let requestHandler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, orientation: .up, options: [:])
                 do {
@@ -136,22 +154,37 @@ final class OCRManager {
     
     // MARK: - Deduplicação e Detecção Automática de Aceite vs. Recusa na Tela da Uber
     
+    /// Extrai uma assinatura numérica (valores em R$, minutos e distâncias) para ignorar oscilações de 1 letra nos endereços
+    private func numericSignature(of text: String) -> String {
+        guard let regex = try? NSRegularExpression(pattern: #"\d+(?:[.,]\d+)?"#, options: []) else {
+            return text
+        }
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        let matches = regex.matches(in: text, options: [], range: range)
+        return matches.compactMap { match in
+            guard let r = Range(match.range, in: text) else { return nil }
+            return text[r].replacingOccurrences(of: ",", with: ".")
+        }.prefix(8).joined(separator: "|")
+    }
+    
     private func handleRecognizedCardText(_ fullText: String) {
         let now = CFAbsoluteTimeGetCurrent()
+        let signature = numericSignature(of: fullText)
         
         stateLock.lock()
         consecutiveEmptyFrames = 0
         hadActiveCardOnScreen = true
         
-        let isSameText = (fullText == lastPublishedText)
+        let isSameCard = (fullText == lastPublishedText) || (!signature.isEmpty && signature == lastPublishedSignature)
         let timeSinceLastPublish = now - lastPublishedTime
         
-        if isSameText && timeSinceLastPublish < duplicateHeartbeatInterval {
+        if isSameCard && timeSinceLastPublish < duplicateHeartbeatInterval {
             stateLock.unlock()
             return
         }
         
         lastPublishedText = fullText
+        lastPublishedSignature = signature
         lastPublishedTime = now
         stateLock.unlock()
         
@@ -160,8 +193,7 @@ final class OCRManager {
     }
     
     /// Analisa o que aparece na tela da Uber logo após o card sumir:
-    /// - Se aparecer tela de navegação de embarque ("iniciar viagem", "embarque", "buscar", "a caminho"), o motorista ACEITOU!
-    /// - Se voltar para "você está online" / "procurando viagens", o motorista RECUSOU!
+    /// - Usa frases específicas da navegação de embarque (evita falsos positivos com "encontrando viagens" da tela ociosa!).
     private func handlePostCardScreen(lowerText: String) {
         stateLock.lock()
         guard hadActiveCardOnScreen else {
@@ -169,14 +201,26 @@ final class OCRManager {
             return
         }
         
-        // Detecta palavras típicas da tela de navegação da Uber após aceitar uma corrida
-        let acceptedPatterns = ["iniciar", "embarque", "encontrando", "a caminho", "deslize", "cheguei"]
-        let didAcceptRide = acceptedPatterns.contains { lowerText.contains($0) }
+        // Se voltou para a tela ociosa da Uber, não marca como aceita
+        let idlePatterns = ["você está online", "voce esta online", "procurando viagens", "encontrando viagens"]
+        let isIdleScreen = idlePatterns.contains { lowerText.contains($0) }
+        
+        // Frases específicas de quando o motorista REALMENTE aceitou a corrida e entrou na rota de embarque
+        let acceptedPatterns = [
+            "iniciar viagem",
+            "deslize para iniciar",
+            "a caminho do embarque",
+            "embarque em",
+            "cheguei ao embarque",
+            "navegar até"
+        ]
+        let didAcceptRide = !isIdleScreen && acceptedPatterns.contains { lowerText.contains($0) }
         
         if didAcceptRide {
             hadActiveCardOnScreen = false
             consecutiveEmptyFrames = 0
             lastPublishedText = ""
+            lastPublishedSignature = ""
             stateLock.unlock()
             publishToAppGroup(text: "\(SharedConstants.systemStatusPrefix)AUTO_ACCEPTED_LAST_RIDE")
             return
@@ -187,6 +231,7 @@ final class OCRManager {
             hadActiveCardOnScreen = false
             consecutiveEmptyFrames = 0
             lastPublishedText = ""
+            lastPublishedSignature = ""
             stateLock.unlock()
             publishToAppGroup(text: "\(SharedConstants.systemStatusPrefix)AGUARDANDO CORRIDA...")
         } else {

@@ -26,7 +26,8 @@ final class RideParser {
         }
 
         // 4. Blocos de deslocamento: 1º = Busca (até o cliente) | 2º = Viagem (cliente até destino)
-        let legPattern = #"(?:(\d+)\s*h(?:oras?)?\s*)?(\d+)\s*(?:(?:m|rn)in(?:utos?)?\.?)\s*[\r\n]*\s*\(\s*(\d+(?:[.,]\d+)?)\s*(k[mr]n?|m)\s*\)\s*[\r\n]*\s*([^\r\n]+)"#
+        // Aceita "(1,2 km)", "• 1,2 km", "- 1,2 km" e não falha se a linha seguinte não tiver endereço
+        let legPattern = #"(?:(\d+)\s*h(?:oras?)?\s*)?(\d+)\s*(?:(?:m|rn)in(?:utos?)?\.?)\s*[\r\n]*\s*(?:\(\s*|[•\-–]\s*)(\d+(?:[.,]\d+)?)\s*(k[mr]n?|m)\s*\)?\s*[\r\n]*([^\r\n]*)"#
         let legs = extractRideLegs(pattern: legPattern, in: sanitizedText)
 
         guard legs.count >= 2 else {

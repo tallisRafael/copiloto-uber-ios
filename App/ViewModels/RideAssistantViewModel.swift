@@ -11,6 +11,8 @@ final class RideAssistantViewModel: ObservableObject {
     @Published var rideHistory: [RideHistoryItem] = []
     @Published var isBroadcastActive: Bool = false
     @Published var latestMapVerification: MapTrafficVerification?
+    @Published var lastOCRDebugText: String = "Nenhum texto recebido ainda."
+    @Published var lastParseStatus: String = "Aguardando leitura da tela..."
 
     @Published var settings: DriverSettings = DriverSettings.load() {
         didSet {
@@ -113,11 +115,14 @@ final class RideAssistantViewModel: ObservableObject {
             }
 
             self.lastRawOCRText = text
+            self.lastOCRDebugText = text
 
             guard let ride = self.parser.parse(text) else {
+                self.lastParseStatus = "Texto recebido, mas não correspondeu ao formato de corrida (preço + 2 trechos)."
                 self.pipManager.refreshNow()
                 return
             }
+            self.lastParseStatus = String(format: "OK: R$ %.2f | %.1f km | %.0f min", ride.valorTotal, ride.kmTotal, ride.tempoTotalMin)
 
             let isNewRide = (ride.fingerprint != self.lastRecordedFingerprint)
             if isNewRide || simulatedMapOverride != nil {

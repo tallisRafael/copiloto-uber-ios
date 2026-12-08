@@ -15,6 +15,7 @@ struct CopilotTabView: View {
                 quickTogglesSection
                 audioSelectorSection
                 quickTestSection
+                ocrDiagnosticSection
             }
             .padding(.horizontal, 16)
             .padding(.bottom, 24)
@@ -360,6 +361,31 @@ struct CopilotTabView: View {
                 }
             }
         }
+    }
+
+    // MARK: - Diagnóstico do Leitor (OCR)
+
+    private var ocrDiagnosticSection: some View {
+        DisclosureGroup("Diagnóstico do Leitor (OCR)") {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Status: \(viewModel.lastParseStatus)")
+                    .font(.caption.bold())
+                    .foregroundColor(.cyan)
+                Text(viewModel.lastOCRDebugText)
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundColor(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(8)
+                    .background(Color.black.opacity(0.35))
+                    .cornerRadius(8)
+            }
+            .padding(.top, 6)
+        }
+        .font(.caption.bold())
+        .foregroundColor(.secondary)
+        .padding(12)
+        .background(Color(.secondarySystemBackground))
+        .cornerRadius(12)
     }
 
     private func formatCurrency(_ value: Double) -> String {
