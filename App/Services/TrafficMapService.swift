@@ -17,14 +17,16 @@ struct MapTrafficVerification: Equatable {
     }
 }
 
-/// Serviço nativo que consulta o Apple Maps (`MKLocalSearch` + `MKDirections`) em segundo plano
-/// com âncora regional padrão em Maringá - PR e trava contra ruas homônimas em outras cidades.
+/// Serviço nativo que consulta o Apple Maps (`MKLocalSearch` + `MKDirections`) em segundo plano.
+/// Busca simultaneamente na Cidade Principal (Maringá) e na Cidade Secundária (Sarandi),
+/// resolvendo ruas com nomes repetidos pelo GPS do carro + distâncias do card da Uber.
 final class TrafficMapService: NSObject, CLLocationManagerDelegate {
 
     static let shared = TrafficMapService()
 
-    /// Coordenada central de Maringá - PR (usada como âncora padrão quando o GPS não está ativo)
+    /// Coordenadas centrais de Maringá (principal) e Sarandi (secundária)
     private static let maringaCoordinate = CLLocationCoordinate2D(latitude: -23.420999, longitude: -51.933056)
+    private static let sarandiCoordinate = CLLocationCoordinate2D(latitude: -23.444118, longitude: -51.876015)
 
     private let locationManager = CLLocationManager()
     private var currentLocation: CLLocation?
@@ -34,9 +36,9 @@ final class TrafficMapService: NSObject, CLLocationManagerDelegate {
     private override init() {
         super.init()
         locationManager.delegate = self
-        locationManager.desiredAccuracy = kCLLocationAccuracyKilometer
-        locationManager.distanceFilter = 500
-        mapItemCache.countLimit = 120
+        locationManager.desiredAccuracy = kCLLocationAccuracyHundredMeters
+        locationManager.distanceFilter = 250
+        mapItemCache.countLimit = 160
     }
 
     func requestLocationAnchorIfNeeded() {
@@ -67,46 +69,68 @@ final class TrafficMapService: NSObject, CLLocationManagerDelegate {
     }
 
     /// Consulta no Apple Maps o tempo real de deslocamento com trânsito (`departureDate = Date()`)
-    /// entre o endereço de embarque e o endereço de destino extraídos pelo OCR.
+    /// testando tanto a Cidade Principal (Maringá) quanto a Secundária (Sarandi) para ruas homônimas.
     func verifyRouteTraffic(
         for ride: RideData,
-        cityContext: String,
+        primaryCity: String,
+        secondaryCity: String = "Sarandi, PR",
         completion: @escaping (MapTrafficVerification?) -> Void
     ) {
         cancelPendingCheck()
         requestLocationAnchorIfNeeded()
 
-        let effectiveCity = cityContext.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            ? "Maringá, PR"
-            : cityContext
-
-        let pickupQuery = enrichAddress(ride.enderecoBusca, withCity: effectiveCity)
-        let dropoffQuery = enrichAddress(ride.enderecoDestino, withCity: effectiveCity)
-
-        guard !pickupQuery.isEmpty, !dropoffQuery.isEmpty else {
+        let rawPickup = ride.enderecoBusca.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawDropoff = ride.enderecoDestino.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rawPickup.isEmpty, !rawDropoff.isEmpty else {
             completion(nil)
             return
         }
 
-        let anchorCoord = currentLocation?.coordinate ?? Self.maringaCoordinate
+        let priCity = primaryCity.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Maringá, PR" : primaryCity.trimmingCharacters(in: .whitespacesAndNewlines)
+        let secCity = secondaryCity.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasDistinctSecondary = !secCity.isEmpty && (secCity.caseInsensitiveCompare(priCity) != .orderedSame)
+
+        let driverGeo: GeoCoordinate? = currentLocation.map {
+            GeoCoordinate(latitude: $0.coordinate.latitude, longitude: $0.coordinate.longitude)
+        }
+        let primaryAnchor = currentLocation?.coordinate ?? Self.maringaCoordinate
+        let secondaryAnchor = secCity.lowercased().contains("sarandi") ? Self.sarandiCoordinate : primaryAnchor
 
         currentTask = Task {
             do {
-                async let pickupTask = searchMapItem(query: pickupQuery, anchor: anchorCoord)
-                async let dropoffTask = searchMapItem(query: dropoffQuery, anchor: anchorCoord)
+                // Dispara as buscas de Embarque e Destino nas duas cidades EM PARALELO (~0,35s total)
+                async let pickupCandidatesTask = resolveCandidates(
+                    for: rawPickup,
+                    primaryCity: priCity,
+                    secondaryCity: hasDistinctSecondary ? secCity : nil,
+                    primaryAnchor: primaryAnchor,
+                    secondaryAnchor: secondaryAnchor
+                )
+                async let dropoffCandidatesTask = resolveCandidates(
+                    for: rawDropoff,
+                    primaryCity: priCity,
+                    secondaryCity: hasDistinctSecondary ? secCity : nil,
+                    primaryAnchor: primaryAnchor,
+                    secondaryAnchor: secondaryAnchor
+                )
 
-                let (pickupItem, dropoffItem) = try await (pickupTask, dropoffTask)
+                let (pickupCandidates, dropoffCandidates) = await (pickupCandidatesTask, dropoffCandidatesTask)
 
-                guard let validPickup = pickupItem,
-                      let validDropoff = dropoffItem,
-                      !Task.isCancelled else {
+                guard !Task.isCancelled,
+                      let bestPair = CityDisambiguator.selectBestPair(
+                          pickups: pickupCandidates,
+                          dropoffs: dropoffCandidates,
+                          driverCoordinate: driverGeo,
+                          expectedPickupKm: ride.kmBusca,
+                          expectedTripKm: ride.kmViagem
+                      ) else {
                     await MainActor.run { completion(nil) }
                     return
                 }
 
                 let request = MKDirections.Request()
-                request.source = validPickup
-                request.destination = validDropoff
+                request.source = bestPair.pickup.payload
+                request.destination = bestPair.dropoff.payload
                 request.transportType = .automobile
                 request.departureDate = Date()
 
@@ -121,8 +145,7 @@ final class TrafficMapService: NSObject, CLLocationManagerDelegate {
                 let mapsTripMinutes = primaryRoute.expectedTravelTime / 60.0
                 let mapsTripKm = primaryRoute.distance / 1000.0
 
-                // TRAVA DE SANIDADE: Se a distância devolvida pelo Maps for completamente incompatível
-                // com a distância do card da Uber (ex: achou uma rua com o mesmo nome em outra cidade), descarta!
+                // Trava de sanidade: descarta se a distância devolvida pelo Maps não condiz com a viagem do card
                 let maxPlausibleKm = max(ride.kmViagem * 2.2, ride.kmViagem + 8.0)
                 let minPlausibleKm = ride.kmViagem * 0.35
                 guard mapsTripKm <= maxPlausibleKm, mapsTripKm >= minPlausibleKm else {
@@ -151,18 +174,76 @@ final class TrafficMapService: NSObject, CLLocationManagerDelegate {
         }
     }
 
-    private func enrichAddress(_ address: String, withCity city: String) -> String {
+    // MARK: - Busca Paralela em Cidade Principal + Secundária
+
+    private func resolveCandidates(
+        for rawAddress: String,
+        primaryCity: String,
+        secondaryCity: String?,
+        primaryAnchor: CLLocationCoordinate2D,
+        secondaryAnchor: CLLocationCoordinate2D
+    ) async -> [CityCandidate<MKMapItem>] {
+        // Se o card da Uber já trouxe o nome explícito da cidade (sem ser "Av. Maringá"), busca apenas nela
+        if let secCity = secondaryCity,
+           let explicitCity = CityDisambiguator.explicitCityMentioned(in: rawAddress, primaryCity: primaryCity, secondaryCity: secCity) {
+            let isPri = (explicitCity == primaryCity)
+            let anchor = isPri ? primaryAnchor : secondaryAnchor
+            let query = enrichAddress(rawAddress, targetCity: explicitCity)
+            if let item = try? await searchMapItem(query: query, anchor: anchor),
+               let loc = item.placemark.location {
+                return [CityCandidate(
+                    coordinate: GeoCoordinate(latitude: loc.coordinate.latitude, longitude: loc.coordinate.longitude),
+                    isPrimaryCity: isPri,
+                    payload: item
+                )]
+            }
+        }
+
+        // Caso contrário (rua sem cidade explícita, potencialmente repetida em Maringá e Sarandi), busca nas DUAS em paralelo!
+        let priQuery = enrichAddress(rawAddress, targetCity: primaryCity)
+        async let priItemTask: MKMapItem? = try? searchMapItem(query: priQuery, anchor: primaryAnchor)
+
+        var secItem: MKMapItem? = nil
+        if let secCity = secondaryCity {
+            let secQuery = enrichAddress(rawAddress, targetCity: secCity)
+            async let secItemTask: MKMapItem? = try? searchMapItem(query: secQuery, anchor: secondaryAnchor)
+            let (pRes, sRes) = await (priItemTask, secItemTask)
+            return buildCandidateList(primaryItem: pRes, secondaryItem: sRes)
+        } else {
+            let pRes = await priItemTask
+            return buildCandidateList(primaryItem: pRes, secondaryItem: secItem)
+        }
+    }
+
+    private func buildCandidateList(primaryItem: MKMapItem?, secondaryItem: MKMapItem?) -> [CityCandidate<MKMapItem>] {
+        var list: [CityCandidate<MKMapItem>] = []
+        if let pItem = primaryItem, let pLoc = pItem.placemark.location {
+            list.append(CityCandidate(
+                coordinate: GeoCoordinate(latitude: pLoc.coordinate.latitude, longitude: pLoc.coordinate.longitude),
+                isPrimaryCity: true,
+                payload: pItem
+            ))
+        }
+        if let sItem = secondaryItem, let sLoc = sItem.placemark.location {
+            let sCoord = GeoCoordinate(latitude: sLoc.coordinate.latitude, longitude: sLoc.coordinate.longitude)
+            // Evita duplicar se o Apple Maps devolveu exatamente o mesmo ponto físico nas duas buscas
+            let isDuplicatePoint = list.contains { $0.coordinate.distanceKm(to: sCoord) < 0.15 }
+            if !isDuplicatePoint {
+                list.append(CityCandidate(
+                    coordinate: sCoord,
+                    isPrimaryCity: false,
+                    payload: sItem
+                ))
+            }
+        }
+        return list
+    }
+
+    private func enrichAddress(_ address: String, targetCity: String) -> String {
         let trimmedAddress = address.trimmingCharacters(in: .whitespacesAndNewlines)
-        let trimmedCity = city.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedCity = targetCity.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedAddress.isEmpty else { return "" }
         guard !trimmedCity.isEmpty else { return trimmedAddress }
-
-        // Se o endereço já menciona Maringá, Sarandi, Marialva, Paiçandu, Iguatemi ou Floriano, não duplica cidade
-        let knownCities = ["maringá", "maringa", "sarandi", "marialva", "paiçandu", "paicandu", "iguatemi", "floriano"]
-        let lowerAddr = trimmedAddress.lowercased()
-        if knownCities.contains(where: { lowerAddr.contains($0) }) || trimmedAddress.localizedCaseInsensitiveContains(trimmedCity) {
-            return trimmedAddress
-        }
         return "\(trimmedAddress), \(trimmedCity)"
     }
 
@@ -176,18 +257,18 @@ final class TrafficMapService: NSObject, CLLocationManagerDelegate {
         searchRequest.naturalLanguageQuery = query
         searchRequest.region = MKCoordinateRegion(
             center: anchor,
-            latitudinalMeters: 35_000,
-            longitudinalMeters: 35_000
+            latitudinalMeters: 25_000,
+            longitudinalMeters: 25_000
         )
 
         let search = MKLocalSearch(request: searchRequest)
         let response = try await search.start()
         let anchorLoc = CLLocation(latitude: anchor.latitude, longitude: anchor.longitude)
 
-        // Só aceita resultados dentro de um raio máximo de 65 km da região de Maringá / motorista
+        // Só aceita resultados dentro de um raio máximo de 45 km da região de Maringá / Sarandi
         if let nearbyItem = response.mapItems.first(where: { item in
             guard let loc = item.placemark.location else { return false }
-            return loc.distance(from: anchorLoc) <= 65_000
+            return loc.distance(from: anchorLoc) <= 45_000
         }) {
             mapItemCache.setObject(nearbyItem, forKey: cacheKey)
             return nearbyItem

@@ -97,14 +97,25 @@ struct SettingsTabView: View {
                 Toggle("Reprovar nota baixa (Vermelho)", isOn: $viewModel.settings.reprovarNotaBaixa)
             }
 
-            // 6. APPLE MAPS (TRÂNSITO REAL)
+            // 6. APPLE MAPS (TRÂNSITO REAL — MARINGÁ PRINCIPAL + SARANDI SECUNDÁRIA)
             Section {
                 Toggle("Validar tempo real no Apple Maps", isOn: $viewModel.settings.usarAppleMaps)
-                TextField("Cidade padrão (opcional, ex: Curitiba, PR)", text: $viewModel.settings.cidadePadrao)
+                HStack {
+                    Text("Cidade principal")
+                    Spacer()
+                    TextField("Maringá, PR", text: $viewModel.settings.cidadePadrao)
+                        .multilineTextAlignment(.trailing)
+                }
+                HStack {
+                    Text("Cidade secundária")
+                    Spacer()
+                    TextField("Sarandi, PR", text: $viewModel.settings.cidadeSecundaria)
+                        .multilineTextAlignment(.trailing)
+                }
             } header: {
                 Text("Trânsito Real (Apple Maps)")
             } footer: {
-                Text("Se a Uber subestimar o tempo em +4 min ou mais, o app recalcula o R$/hora usando o tempo real do Apple Maps.")
+                Text("Para ruas com nome repetido nas duas cidades, o app cruza seu GPS atual e os KM do card da Uber para escolher automaticamente entre Maringá e Sarandi.")
             }
 
             // 7. ZONAS DE RISCO (LISTA MANUAL)

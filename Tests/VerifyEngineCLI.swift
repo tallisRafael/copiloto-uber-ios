@@ -38,8 +38,11 @@ struct VerifyEngineCLI {
 
         print("=== EXECUTANDO TESTES UNITÁRIOS REAIS EM SWIFT (MOTOR DE PRODUÇÃO) ===")
 
-        // 1. Cidade padrão Maringá, PR
-        check(defaultSettings.cidadePadrao == "Maringá, PR", "1. Cidade padrão é Maringá, PR")
+        // 1. Cidade principal Maringá, PR e secundária Sarandi, PR
+        check(
+            defaultSettings.cidadePadrao == "Maringá, PR" && defaultSettings.cidadeSecundaria == "Sarandi, PR",
+            "1. Cidades padrão: Maringá, PR (principal) e Sarandi, PR (secundária)"
+        )
 
         // 2. CRÍTICO: Vision quebrando linha entre "R$" e "12,91" E entre "2 min" e "(0,4 km)"
         let visionMultilineOCR = """
@@ -165,6 +168,77 @@ struct VerifyEngineCLI {
         } else {
             check(false, "11. Apple Maps trânsito", detail: "parse retornou nil!")
         }
+
+        // 12-15. Desambiguação de Ruas Repetidas entre Maringá (Principal) e Sarandi (Secundária)
+        let mgaCentro = GeoCoordinate(latitude: -23.4209, longitude: -51.9331)
+        let mgaZona7  = GeoCoordinate(latitude: -23.4045, longitude: -51.9380) // ~2.4 km de rua do Centro Maringá
+        let sarCentro = GeoCoordinate(latitude: -23.4441, longitude: -51.8760) // ~8.2 km de rua do Centro Maringá
+        let sarBairro = GeoCoordinate(latitude: -23.4520, longitude: -51.8680) // ~1.5 km de rua do Centro Sarandi
+
+        let pickupsHomonym = [
+            CityCandidate(coordinate: mgaCentro, isPrimaryCity: true, payload: "Maringa_Pickup"),
+            CityCandidate(coordinate: sarCentro, isPrimaryCity: false, payload: "Sarandi_Pickup")
+        ]
+        let dropoffsHomonym = [
+            CityCandidate(coordinate: mgaZona7, isPrimaryCity: true, payload: "Maringa_Dropoff"),
+            CityCandidate(coordinate: sarBairro, isPrimaryCity: false, payload: "Sarandi_Dropoff")
+        ]
+
+        // 12. Motorista com GPS em Maringá (busca 0.5 km) e corrida curta (2.5 km) -> Maringá -> Maringá
+        if let pair1 = CityDisambiguator.selectBestPair(
+            pickups: pickupsHomonym,
+            dropoffs: dropoffsHomonym,
+            driverCoordinate: GeoCoordinate(latitude: -23.4225, longitude: -51.9345),
+            expectedPickupKm: 0.5,
+            expectedTripKm: 2.5
+        ) {
+            check(pair1.pickup.payload == "Maringa_Pickup" && pair1.dropoff.payload == "Maringa_Dropoff",
+                  "12. Rua repetida: GPS em Maringá + viagem curta (2.5 km) -> Maringá -> Maringá")
+        } else {
+            check(false, "12. Rua repetida Maringá -> Maringá")
+        }
+
+        // 13. Motorista com GPS em Maringá, mas a Uber diz que a viagem tem 9.5 km -> Destino só bate com a rua homônima em Sarandi!
+        if let pair2 = CityDisambiguator.selectBestPair(
+            pickups: pickupsHomonym,
+            dropoffs: dropoffsHomonym,
+            driverCoordinate: GeoCoordinate(latitude: -23.4225, longitude: -51.9345),
+            expectedPickupKm: 0.5,
+            expectedTripKm: 9.5
+        ) {
+            check(pair2.pickup.payload == "Maringa_Pickup" && pair2.dropoff.payload == "Sarandi_Dropoff",
+                  "13. Rua repetida: GPS em Maringá + viagem 9.5 km -> detecta destino homônimo em Sarandi!")
+        } else {
+            check(false, "13. Rua repetida Maringá -> Sarandi")
+        }
+
+        // 14. Motorista rodando fisicamente em Sarandi (GPS em Sarandi, busca 0.6 km, viagem interna 1.6 km) -> Sarandi -> Sarandi!
+        if let pair3 = CityDisambiguator.selectBestPair(
+            pickups: pickupsHomonym,
+            dropoffs: dropoffsHomonym,
+            driverCoordinate: GeoCoordinate(latitude: -23.4455, longitude: -51.8745),
+            expectedPickupKm: 0.6,
+            expectedTripKm: 1.6
+        ) {
+            check(pair3.pickup.payload == "Sarandi_Pickup" && pair3.dropoff.payload == "Sarandi_Dropoff",
+                  "14. Rua repetida: GPS em Sarandi + corrida curta -> Sarandi -> Sarandi")
+        } else {
+            check(false, "14. Rua repetida Sarandi -> Sarandi")
+        }
+
+        // 15. "Av. Maringá, 800" NÃO deve ser confundido com menção explícita da cidade de Maringá (pois existe Av. Maringá em Sarandi!)
+        let explicitCheck = CityDisambiguator.explicitCityMentioned(
+            in: "Av. Maringá, 800",
+            primaryCity: "Maringá, PR",
+            secondaryCity: "Sarandi, PR"
+        )
+        let explicitSarandi = CityDisambiguator.explicitCityMentioned(
+            in: "Av. Londrina, 500 - Sarandi",
+            primaryCity: "Maringá, PR",
+            secondaryCity: "Sarandi, PR"
+        )
+        check(explicitCheck == nil && explicitSarandi == "Sarandi, PR",
+              "15. 'Av. Maringá, 800' testa as 2 cidades sem falso positivo, e '- Sarandi' vai direto em Sarandi")
 
         print("=== RESULTADO: \(passedTests) APROVADOS | \(failedTests) FALHAS ===")
         if failedTests > 0 {

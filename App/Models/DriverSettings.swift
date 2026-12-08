@@ -92,11 +92,39 @@ struct DriverSettings: Codable, Equatable {
     /// Lista manual de bairros/ruas proibidos (reprova imediatamente em qualquer distância)
     var zonasDeRisco: [String] = []
 
-    // MARK: - Apple Maps & Comportamento
+    // MARK: - Apple Maps & Comportamento (Maringá Principal + Sarandi Secundária)
     var usarAppleMaps: Bool = true
     var cidadePadrao: String = "Maringá, PR"
+    var cidadeSecundaria: String = "Sarandi, PR"
     var modoDiscreto: Bool = false
     var autoResetSegundos: Double = 10.0
+
+    init() {}
+
+    /// Decodificação resiliente para não perder configurações já salvas no iPhone ao adicionar novos campos
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = DriverSettings()
+        routine = try c.decodeIfPresent(WorkRoutine.self, forKey: .routine) ?? d.routine
+        costs = try c.decodeIfPresent(VehicleCosts.self, forKey: .costs) ?? d.costs
+        metaKmVerde = try c.decodeIfPresent(Double.self, forKey: .metaKmVerde) ?? d.metaKmVerde
+        metaKmAmarelo = try c.decodeIfPresent(Double.self, forKey: .metaKmAmarelo) ?? d.metaKmAmarelo
+        metaHoraVerde = try c.decodeIfPresent(Double.self, forKey: .metaHoraVerde) ?? d.metaHoraVerde
+        metaHoraAmarelo = try c.decodeIfPresent(Double.self, forKey: .metaHoraAmarelo) ?? d.metaHoraAmarelo
+        bloquearParadas = try c.decodeIfPresent(Bool.self, forKey: .bloquearParadas) ?? d.bloquearParadas
+        maxKmBusca = try c.decodeIfPresent(Double.self, forKey: .maxKmBusca) ?? d.maxKmBusca
+        maxMinBusca = try c.decodeIfPresent(Double.self, forKey: .maxMinBusca) ?? d.maxMinBusca
+        notaMinima = try c.decodeIfPresent(Double.self, forKey: .notaMinima) ?? d.notaMinima
+        reprovarNotaBaixa = try c.decodeIfPresent(Bool.self, forKey: .reprovarNotaBaixa) ?? d.reprovarNotaBaixa
+        zonasDeRisco = try c.decodeIfPresent([String].self, forKey: .zonasDeRisco) ?? d.zonasDeRisco
+        usarAppleMaps = try c.decodeIfPresent(Bool.self, forKey: .usarAppleMaps) ?? d.usarAppleMaps
+        let savedPri = try c.decodeIfPresent(String.self, forKey: .cidadePadrao) ?? d.cidadePadrao
+        cidadePadrao = savedPri.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Maringá, PR" : savedPri
+        let savedSec = try c.decodeIfPresent(String.self, forKey: .cidadeSecundaria) ?? d.cidadeSecundaria
+        cidadeSecundaria = savedSec
+        modoDiscreto = try c.decodeIfPresent(Bool.self, forKey: .modoDiscreto) ?? d.modoDiscreto
+        autoResetSegundos = try c.decodeIfPresent(Double.self, forKey: .autoResetSegundos) ?? d.autoResetSegundos
+    }
 
     // MARK: - Cálculos Derivados (Padrão GigU)
 

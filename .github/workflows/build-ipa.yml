@@ -20,6 +20,7 @@ jobs:
             Tests/VerifyEngineCLI.swift \
             App/Models/DriverSettings.swift \
             App/Models/RideModels.swift \
+            App/Engine/CityDisambiguator.swift \
             App/Engine/RideParser.swift \
             App/Engine/RideEvaluator.swift \
             -o /tmp/verify_engine

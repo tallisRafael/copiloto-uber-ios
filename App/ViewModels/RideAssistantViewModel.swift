@@ -155,7 +155,8 @@ final class RideAssistantViewModel: ObservableObject {
                 let expectedFingerprint = ride.fingerprint
                 TrafficMapService.shared.verifyRouteTraffic(
                     for: ride,
-                    cityContext: self.settings.cidadePadrao
+                    primaryCity: self.settings.cidadePadrao,
+                    secondaryCity: self.settings.cidadeSecundaria
                 ) { [weak self] verification in
                     guard let self = self,
                           let verification = verification,
