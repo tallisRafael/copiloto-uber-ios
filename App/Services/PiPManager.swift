@@ -28,7 +28,11 @@ final class PiPManager: NSObject, ObservableObject {
     private var cachedFormatDescription: CMVideoFormatDescription?
     private var needsImageRedraw: Bool = true
 
+    /// Player de áudio 100% silencioso em loop para impedir que o iOS suspenda o app (e o socket UDP) atrás da Uber
+    private var silentKeepAlivePlayer: AVAudioPlayer?
+
     deinit {
+        silentKeepAlivePlayer?.stop()
         refreshTimer?.invalidate()
         possibleObservation?.invalidate()
         NotificationCenter.default.removeObserver(self)
@@ -37,6 +41,7 @@ final class PiPManager: NSObject, ObservableObject {
     func setup(with viewModel: RideAssistantViewModel) {
         self.viewModel = viewModel
         configureAudioSessionForPiP(force: true)
+        startSilentAudioKeepAliveIfNeeded()
         registerAudioInterruptionObserver()
 
         refreshTimer?.invalidate()
@@ -75,6 +80,7 @@ final class PiPManager: NSObject, ObservableObject {
             guard let self = self else { return }
             if type == .ended {
                 self.configureAudioSessionForPiP(force: true)
+                self.startSilentAudioKeepAliveIfNeeded()
                 self.refreshNow()
             }
         }
@@ -115,6 +121,7 @@ final class PiPManager: NSObject, ObservableObject {
     func togglePiP() {
         pipAlertMessage = nil
         configureAudioSessionForPiP(force: true)
+        startSilentAudioKeepAliveIfNeeded()
         enqueueRenderedFrame(forceRedraw: true)
         initializePiPControllerIfNeeded()
 
@@ -172,6 +179,55 @@ final class PiPManager: NSObject, ObservableObject {
         } catch {
             print("[PiPManager] Falha ao configurar AVAudioSession: \(error)")
         }
+    }
+
+    /// Mantém uma trilha WAV silenciosa em loop para que o iOS nunca congele o processo do app enquanto estiver atrás da Uber.
+    func startSilentAudioKeepAliveIfNeeded() {
+        if let player = silentKeepAlivePlayer, player.isPlaying {
+            return
+        }
+        let wavData = Self.makeSilentWAVData()
+        do {
+            let player = try AVAudioPlayer(data: wavData, fileTypeHint: AVFileType.wav.rawValue)
+            player.numberOfLoops = -1
+            player.volume = 0.01
+            player.prepareToPlay()
+            player.play()
+            silentKeepAlivePlayer = player
+        } catch {
+            print("[PiPManager] Falha ao iniciar silent keep-alive: \(error)")
+        }
+    }
+
+    private static func makeSilentWAVData() -> Data {
+        let sampleRate: UInt32 = 8000
+        let numSamples: UInt32 = 8000 // 1 segundo mono 16-bit PCM = 16 KB
+        let bytesPerSample: UInt16 = 2
+        let numChannels: UInt16 = 1
+        let dataSize: UInt32 = numSamples * UInt32(bytesPerSample)
+        let chunkSize: UInt32 = 36 + dataSize
+        let byteRate: UInt32 = sampleRate * UInt32(numChannels) * UInt32(bytesPerSample)
+        let blockAlign: UInt16 = numChannels * bytesPerSample
+        let bitsPerSample: UInt16 = 16
+
+        var data = Data()
+        data.append(contentsOf: "RIFF".utf8)
+        withUnsafeBytes(of: chunkSize.littleEndian) { data.append(contentsOf: $0) }
+        data.append(contentsOf: "WAVE".utf8)
+        data.append(contentsOf: "fmt ".utf8)
+        let subchunk1Size: UInt32 = 16
+        withUnsafeBytes(of: subchunk1Size.littleEndian) { data.append(contentsOf: $0) }
+        let audioFormat: UInt16 = 1 // PCM
+        withUnsafeBytes(of: audioFormat.littleEndian) { data.append(contentsOf: $0) }
+        withUnsafeBytes(of: numChannels.littleEndian) { data.append(contentsOf: $0) }
+        withUnsafeBytes(of: sampleRate.littleEndian) { data.append(contentsOf: $0) }
+        withUnsafeBytes(of: byteRate.littleEndian) { data.append(contentsOf: $0) }
+        withUnsafeBytes(of: blockAlign.littleEndian) { data.append(contentsOf: $0) }
+        withUnsafeBytes(of: bitsPerSample.littleEndian) { data.append(contentsOf: $0) }
+        data.append(contentsOf: "data".utf8)
+        withUnsafeBytes(of: dataSize.littleEndian) { data.append(contentsOf: $0) }
+        data.append(Data(count: Int(dataSize))) // amostras = 0 (silêncio absoluto)
+        return data
     }
 
     private func enqueueRenderedFrame(forceRedraw: Bool) {

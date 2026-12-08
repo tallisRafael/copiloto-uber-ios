@@ -29,7 +29,9 @@ final class OCRManager {
     private var lastPublishedText: String = ""
     private var lastPublishedSignature: String = ""
     private var lastPublishedTime: CFAbsoluteTime = 0
+    private var lastHeartbeatTime: CFAbsoluteTime = 0
     private let duplicateHeartbeatInterval: CFAbsoluteTime = 2.50
+    private let idleHeartbeatInterval: CFAbsoluteTime = 3.00
     
     /// Contador de frames consecutivos sem card na tela para notificar limpeza rápida e detectar Aceite/Recusa
     private var consecutiveEmptyFrames: Int = 0
@@ -122,25 +124,25 @@ final class OCRManager {
                     let fullText = filteredLines.joined(separator: "\n")
                     let lowerText = fullText.lowercased()
                     
-                    // Verifica se há um card de oferta de corrida na tela ("R$" + unidade de distância km ou m)
-                    let hasPrice = fullText.contains("R$") || fullText.contains("RS")
-                    let hasDistance = lowerText.contains("km") || lowerText.contains("krn") || (lowerText.range(of: #"\(\s*\d+\s*m\s*\)"#, options: .regularExpression) != nil)
-                    let looksLikeRideCard = hasPrice && hasDistance
-                    
+                    // Verifica de forma ampla se há um possível card de corrida na tela (preço ou tempo/distância)
+                    let hasPrice = fullText.contains("R$") || fullText.contains("RS") || fullText.contains("$")
+                    let hasMetrics = lowerText.contains("km") || lowerText.contains("krn") || lowerText.contains("min") || lowerText.contains("rnin")
+                    let looksLikeRideCard = hasPrice && hasMetrics
+
                     if looksLikeRideCard {
                         self.handleRecognizedCardText(fullText)
                     } else {
                         self.handlePostCardScreen(lowerText: lowerText)
                     }
                 }
-                
-                // .fast + minimumTextHeight 0.02 mantém o consumo de RAM bem abaixo do teto de 50 MB da Broadcast Extension
-                request.recognitionLevel = .fast
+
+                // .accurate garante leitura fiel de vírgulas, R$, parênteses e fontes pequenas da Uber
+                request.recognitionLevel = .accurate
                 request.usesLanguageCorrection = false
-                request.minimumTextHeight = 0.02
+                request.minimumTextHeight = 0.012
                 request.recognitionLanguages = ["pt-BR", "en-US"]
-                // Foca nos 78% inferiores da tela onde o card da Uber sobe (ignora barra de status/banners no topo sem cortar o preço R$)
-                request.regionOfInterest = CGRect(x: 0.0, y: 0.0, width: 1.0, height: 0.78)
+                // Cobre 88% inferiores da tela (ignora apenas barra de status/notificações no extremo topo)
+                request.regionOfInterest = CGRect(x: 0.0, y: 0.0, width: 1.0, height: 0.88)
                 
                 let requestHandler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, orientation: .up, options: [:])
                 do {
@@ -195,9 +197,17 @@ final class OCRManager {
     /// Analisa o que aparece na tela da Uber logo após o card sumir:
     /// - Usa frases específicas da navegação de embarque (evita falsos positivos com "encontrando viagens" da tela ociosa!).
     private func handlePostCardScreen(lowerText: String) {
+        let now = CFAbsoluteTimeGetCurrent()
         stateLock.lock()
         guard hadActiveCardOnScreen else {
+            let shouldSendHeartbeat = (now - lastHeartbeatTime) >= idleHeartbeatInterval
+            if shouldSendHeartbeat {
+                lastHeartbeatTime = now
+            }
             stateLock.unlock()
+            if shouldSendHeartbeat {
+                publishToAppGroup(text: "\(SharedConstants.systemStatusPrefix)HEARTBEAT")
+            }
             return
         }
         

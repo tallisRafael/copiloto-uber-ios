@@ -13,6 +13,7 @@ final class RideAssistantViewModel: ObservableObject {
     @Published var latestMapVerification: MapTrafficVerification?
     @Published var lastOCRDebugText: String = "Nenhum texto recebido ainda."
     @Published var lastParseStatus: String = "Aguardando leitura da tela..."
+    @Published var ipcPacketsReceived: Int = 0
 
     @Published var settings: DriverSettings = DriverSettings.load() {
         didSet {
@@ -321,6 +322,11 @@ final class RideAssistantViewModel: ObservableObject {
     }
 
     private func handleSystemStatus(_ status: String) {
+        if status == "HEARTBEAT" {
+            isBroadcastActive = true
+            pipManager.startSilentAudioKeepAliveIfNeeded()
+            return
+        }
         clearCurrentVerdict()
         if status == "AUTO_ACCEPTED_LAST_RIDE" {
             if !rideHistory.isEmpty && !rideHistory[0].isAccepted {
@@ -329,6 +335,7 @@ final class RideAssistantViewModel: ObservableObject {
             currentVerdict = .waiting
         } else if status == "AGUARDANDO CORRIDA..." {
             isBroadcastActive = true
+            pipManager.startSilentAudioKeepAliveIfNeeded()
             currentVerdict = .waiting
         } else if status == "CAPTURA ENCERRADA" {
             isBroadcastActive = false
@@ -371,6 +378,7 @@ final class RideAssistantViewModel: ObservableObject {
         }
         lastDeliveredIPCPayload = text
         lastDeliveredIPCTime = now
+        ipcPacketsReceived += 1
         handleNewOCRText(text, isSimulated: false)
     }
 

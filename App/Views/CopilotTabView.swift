@@ -35,7 +35,11 @@ struct CopilotTabView: View {
                     Circle()
                         .fill(viewModel.isBroadcastActive ? Color.green : Color.orange)
                         .frame(width: 8, height: 8)
-                    Text(viewModel.isBroadcastActive ? "Leitor de Tela Ativo" : "Passo 1: Iniciar Captura de Tela")
+                    Text(
+                        viewModel.isBroadcastActive
+                            ? "Leitor Ativo • \(viewModel.ipcPacketsReceived) leituras"
+                            : "Passo 1: Iniciar Captura de Tela"
+                    )
                         .font(.caption2.bold())
                         .foregroundColor(.secondary)
                 }

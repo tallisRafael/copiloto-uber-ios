@@ -45,6 +45,26 @@ final class RideEvaluatorTests: XCTestCase {
         XCTAssertEqual(ride?.ganhoPorHora() ?? 0, 60.00, accuracy: 0.01)
     }
 
+    func testParserNovoCardUberComKmAntesDeMinETaxasUnitarias() {
+        let ocr = """
+        UberX Exclusivo
+        R$ 24,50
+        4 min (1.2 km)
+        Av. Paulista, 1000 - Bela Vista
+        Aeroporto de Congonhas
+        R$ 3,10 / km
+        R$ 48,00 / hora
+        Viagem: 8.5 km • 22 min estimada
+        """
+        let ride = parser.parse(ocr)
+        XCTAssertNotNil(ride)
+        XCTAssertEqual(ride?.valorTotal ?? 0, 24.50, accuracy: 0.01)
+        XCTAssertEqual(ride?.kmBusca ?? 0, 1.2, accuracy: 0.01)
+        XCTAssertEqual(ride?.kmViagem ?? 0, 8.5, accuracy: 0.01)
+        XCTAssertEqual(ride?.tempoBuscaMin ?? 0, 4.0, accuracy: 0.01)
+        XCTAssertEqual(ride?.tempoViagemMin ?? 0, 22.0, accuracy: 0.01)
+    }
+
     func testSemaforoVerde() {
         var settings = DriverSettings()
         settings.costs.usarCustoManual = true
