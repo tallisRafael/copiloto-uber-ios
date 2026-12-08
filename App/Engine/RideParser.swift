@@ -89,7 +89,7 @@ final class RideParser {
         // 1ª PRIORIDADE (MULTILINHA — IGUAL AO 12c035d QUE FUNCIONAVA NO IPHONE!):
         // No card da Uber, o Vision frequentemente coloca "R$" numa linha e "12,91" na linha de baixo ("R$\n12,91")!
         // Rodar apenas linha-a-linha falhava quando o "R$" vinha separado por quebra de linha.
-        let multilinePricePattern = #"(?<!\+)(?:R\s*[\$S5]|\$)\s*[\r\n]*\s*(\d{1,4}(?:\s*[.,]\s*\d{2}|\s+\d{2}))(?!\s*(?:\/|por\s+)\s*(?:k[mr]n?|h))"#
+        let multilinePricePattern = #"(?<![\+\w])(?:R\s*[\$S5]|\$)\s*[\r\n]*\s*(\d{1,4}(?:\s*[.,]\s*\d{2}|\s+\d{2}))(?!\s*(?:\/|por\s+)\s*(?:k[mr]n?|h))"#
         if let multiRegex = try? NSRegularExpression(pattern: multilinePricePattern, options: [.caseInsensitive]) {
             let nsRange = NSRange(fullText.startIndex..<fullText.endIndex, in: fullText)
             for match in multiRegex.matches(in: fullText, options: [], range: nsRange) {
@@ -97,10 +97,10 @@ final class RideParser {
                       let fullR = Range(match.range(at: 0), in: fullText),
                       let valR = Range(match.range(at: 1), in: fullText) else { continue }
 
-                // Garante que não é bônus dinâmico "+ R$ 3,50" nem "Inclui +R$"
-                let prefixStart = fullText.index(fullR.lowerBound, offsetBy: -10, limitedBy: fullText.startIndex) ?? fullText.startIndex
-                let prefix = fullText[prefixStart..<fullR.lowerBound].trimmingCharacters(in: .whitespaces)
-                if prefix.hasSuffix("+") || prefix.lowercased().hasSuffix("inclui") {
+                // Garante que na mesma linha antes do valor não existe "+" de bônus dinâmico (ex: "+ R$ 3,50" ou "Inclui +R$")
+                let lineStart = fullText[..<fullR.lowerBound].lastIndex(of: "\n").map { fullText.index(after: $0) } ?? fullText.startIndex
+                let sameLinePrefix = fullText[lineStart..<fullR.lowerBound].trimmingCharacters(in: .whitespaces).lowercased()
+                if sameLinePrefix.contains("+") || sameLinePrefix.hasSuffix("inclui") {
                     continue
                 }
 
