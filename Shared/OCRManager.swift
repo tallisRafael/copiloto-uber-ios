@@ -162,10 +162,11 @@ final class OCRManager {
                     let fullText = filteredLines.joined(separator: "\n")
                     let lowerText = fullText.lowercased()
                     
-                    // Verifica de forma ampla se há um possível card de corrida na tela (preço ou tempo/distância)
-                    let hasPrice = fullText.contains("R$") || fullText.contains("RS") || fullText.contains("$")
+                    // Verifica de forma ampla se há um possível card de corrida na tela
+                    let hasPrice = fullText.contains("R$") || fullText.contains("RS") || fullText.contains("R5") || fullText.contains("$")
+                    let hasUberCue = lowerText.contains("aceitar") || lowerText.contains("uber") || lowerText.contains("exclusivo") || lowerText.contains("viagem") || lowerText.contains("radar")
                     let hasMetrics = lowerText.contains("km") || lowerText.contains("krn") || lowerText.contains("min") || lowerText.contains("rnin")
-                    let looksLikeRideCard = hasPrice && hasMetrics
+                    let looksLikeRideCard = (hasPrice || hasUberCue) && hasMetrics
 
                     if looksLikeRideCard {
                         self.handleRecognizedCardText(fullText)

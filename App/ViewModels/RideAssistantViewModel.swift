@@ -62,6 +62,7 @@ final class RideAssistantViewModel: ObservableObject {
     init() {
         rideHistory = Self.loadHistoryFromDisk()
         _ = SpeechManager.shared
+        TrafficMapService.shared.requestLocationAnchorIfNeeded()
         pipManager.setup(with: self)
         registerDarwinNotificationObserver()
         startLocalUDPReceiver()
@@ -149,8 +150,8 @@ final class RideAssistantViewModel: ObservableObject {
                 voiceType: self.driverVoiceType
             )
 
-            // Validação assíncrona no Apple Maps para detectar se a Uber subestimou o tempo real
-            if isNewRide && self.settings.usarAppleMaps && simulatedMapOverride == nil {
+            // Validação assíncrona no Apple Maps (apenas em corridas reais da Uber, ou quando houver override de simulação)
+            if !isSimulated && isNewRide && self.settings.usarAppleMaps && simulatedMapOverride == nil {
                 let expectedFingerprint = ride.fingerprint
                 TrafficMapService.shared.verifyRouteTraffic(
                     for: ride,

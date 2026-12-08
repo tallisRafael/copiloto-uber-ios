@@ -162,7 +162,8 @@ final class SpeechManager: NSObject, UNUserNotificationCenterDelegate, AVSpeechS
     private func speak(_ text: String, voiceType: DriverVoiceType) {
         do {
             let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playback, mode: .voicePrompt, options: [.mixWithOthers, .duckOthers])
+            // Mantém mode: .default para NUNCA pausar o silentKeepAlivePlayer do PiPManager!
+            try session.setCategory(.playback, mode: .default, options: [.mixWithOthers, .duckOthers])
             try session.setActive(true)
         } catch {
             print("[SpeechManager] Erro AVAudioSession: \(error)")
@@ -196,6 +197,7 @@ final class SpeechManager: NSObject, UNUserNotificationCenterDelegate, AVSpeechS
         } catch {
             print("[SpeechManager] Erro ao restaurar AVAudioSession: \(error)")
         }
+        NotificationCenter.default.post(name: Notification.Name("CopilotEnsureKeepAlive"), object: nil)
     }
 
     func postSystemWarningBanner(title: String, body: String) {

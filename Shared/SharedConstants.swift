@@ -169,6 +169,10 @@ final class LocalOCRReceiver {
         // Usa apenas SO_REUSEADDR (evita SO_REUSEPORT dividir datagramas entre sockets)
         setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
         
+        // Timeout de 4s no recv() para nunca ficar preso num descritor morto após bloqueio de tela
+        var rcvTimeout = timeval(tv_sec: 4, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rcvTimeout, socklen_t(MemoryLayout<timeval>.size))
+        
         var addr = sockaddr_in()
         addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
         addr.sin_family = sa_family_t(AF_INET)
@@ -199,7 +203,7 @@ final class LocalOCRReceiver {
                     }
                 }
             } else if bytesRead < 0 {
-                if errno == EINTR { continue }
+                if errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK { continue }
                 break
             } else {
                 break

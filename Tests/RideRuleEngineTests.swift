@@ -225,4 +225,40 @@ final class RideEvaluatorTests: XCTestCase {
         XCTAssertTrue(data.temParada, "O filtro do PiP nunca deve apagar a indicação de parada da Uber!")
         XCTAssertTrue(data.enderecoBusca.contains("Recompensa"))
     }
+
+    func testParserSuportaLayoutsReaisVariadosDaUberBrasil() {
+        // Caso 1: "$ 14, 90" sem R (onde \b antigo falhava) + "até você" + "de viagem"
+        let layoutNovo = """
+        UberX Exclusivo
+        $ 14, 90
+        4,94 (112)
+        3 min até você (1,1 km)
+        Av. Colombo, 2500
+        14 min de viagem • 6,4 km
+        Av. Brasil, 1200
+        Aceitar
+        """
+        let d1 = try! XCTUnwrap(parser.parse(layoutNovo))
+        XCTAssertEqual(d1.valorTotal, 14.90, accuracy: 0.01)
+        XCTAssertEqual(d1.kmBusca, 1.1, accuracy: 0.01)
+        XCTAssertEqual(d1.kmViagem, 6.4, accuracy: 0.01)
+
+        // Caso 2: Preço sem R$ lido pelo Vision ("18,40" isolado) + blocos separados
+        let layoutSemCifrao = """
+        UberX
+        18,40
+        4,89
+        4 min
+        1,5 km
+        Zona 7, Maringá
+        16 min
+        8,5 km
+        Centro, Maringá
+        Aceitar
+        """
+        let d2 = try! XCTUnwrap(parser.parse(layoutSemCifrao))
+        XCTAssertEqual(d2.valorTotal, 18.40, accuracy: 0.01)
+        XCTAssertEqual(d2.kmTotal, 10.0, accuracy: 0.01)
+        XCTAssertEqual(d2.tempoTotalMin, 20.0, accuracy: 0.01)
+    }
 }

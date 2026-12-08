@@ -62,13 +62,33 @@ final class PiPManager: NSObject, ObservableObject {
     }
 
     private func registerAudioInterruptionObserver() {
-        NotificationCenter.default.removeObserver(self, name: AVAudioSession.interruptionNotification, object: nil)
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(handleAudioInterruption(_:)),
-            name: AVAudioSession.interruptionNotification,
-            object: nil
-        )
+        let nc = NotificationCenter.default
+        nc.removeObserver(self)
+        nc.addObserver(self, selector: #selector(handleAudioInterruption(_:)), name: AVAudioSession.interruptionNotification, object: nil)
+        nc.addObserver(self, selector: #selector(handleAudioRouteOrReset(_:)), name: AVAudioSession.routeChangeNotification, object: nil)
+        nc.addObserver(self, selector: #selector(handleAudioRouteOrReset(_:)), name: AVAudioSession.mediaServicesWereResetNotification, object: nil)
+        nc.addObserver(self, selector: #selector(handleEnsureKeepAlive(_:)), name: Notification.Name("CopilotEnsureKeepAlive"), object: nil)
+        nc.addObserver(self, selector: #selector(handleEnsureKeepAlive(_:)), name: UIApplication.didEnterBackgroundNotification, object: nil)
+        nc.addObserver(self, selector: #selector(handleEnsureKeepAlive(_:)), name: UIApplication.willEnterForegroundNotification, object: nil)
+    }
+
+    @objc private func handleAudioRouteOrReset(_ notification: Notification) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            self.configureAudioSessionForPiP(force: true)
+            self.silentKeepAlivePlayer = nil
+            self.startSilentAudioKeepAliveIfNeeded()
+            self.refreshNow()
+        }
+    }
+
+    @objc private func handleEnsureKeepAlive(_ notification: Notification) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            self.configureAudioSessionForPiP(force: true)
+            self.startSilentAudioKeepAliveIfNeeded()
+            self.enqueueRenderedFrame(forceRedraw: false)
+        }
     }
 
     @objc private func handleAudioInterruption(_ notification: Notification) {
@@ -226,12 +246,24 @@ final class PiPManager: NSObject, ObservableObject {
         withUnsafeBytes(of: bitsPerSample.littleEndian) { data.append(contentsOf: $0) }
         data.append(contentsOf: "data".utf8)
         withUnsafeBytes(of: dataSize.littleEndian) { data.append(contentsOf: $0) }
-        data.append(Data(count: Int(dataSize))) // amostras = 0 (silêncio absoluto)
+        // Sinal PCM sub-audível (±1 LSB = -90 dBFS): 100% inaudível, mas impede o daemon audiomxd do iOS
+        // de detectar "digital zero" e suspender o processo do app atrás da Uber!
+        var pcmBytes = [UInt8](repeating: 0, count: Int(dataSize))
+        for i in stride(from: 0, to: Int(dataSize), by: 4) {
+            pcmBytes[i] = 1
+            pcmBytes[i + 1] = 0
+            if i + 3 < Int(dataSize) {
+                pcmBytes[i + 2] = 0xFF
+                pcmBytes[i + 3] = 0xFF
+            }
+        }
+        data.append(contentsOf: pcmBytes)
         return data
     }
 
     private func enqueueRenderedFrame(forceRedraw: Bool) {
-        if forceRedraw || needsImageRedraw || cachedPixelBuffer == nil || cachedFormatDescription == nil {
+        let shouldRedraw = forceRedraw || needsImageRedraw || cachedPixelBuffer == nil || cachedFormatDescription == nil
+        if shouldRedraw {
             guard let viewModel = viewModel else { return }
             let rendered = PiPCardRenderer.render(PiPCardRenderer.Input(
                 verdict: viewModel.currentVerdict,
@@ -253,7 +285,11 @@ final class PiPManager: NSObject, ObservableObject {
             sampleBufferDisplayLayer.flush()
         }
 
-        guard sampleBufferDisplayLayer.isReadyForMoreMediaData else { return }
+        // CRÍTICO: Quando a cor/estado do card muda (shouldRedraw) ou a fila encheu em background,
+        // limpamos os frames cinzas antigos com flush() para que a janela PiP pinte a nova cor NA HORA!
+        if shouldRedraw || !sampleBufferDisplayLayer.isReadyForMoreMediaData {
+            sampleBufferDisplayLayer.flush()
+        }
 
         guard let buffer = cachedPixelBuffer,
               let formatDesc = cachedFormatDescription,

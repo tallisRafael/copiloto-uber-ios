@@ -94,7 +94,7 @@ struct DriverSettings: Codable, Equatable {
 
     // MARK: - Apple Maps & Comportamento
     var usarAppleMaps: Bool = true
-    var cidadePadrao: String = ""
+    var cidadePadrao: String = "Maringá, PR"
     var modoDiscreto: Bool = false
     var autoResetSegundos: Double = 10.0
 
@@ -144,8 +144,11 @@ struct DriverSettings: Codable, Equatable {
 
     static func load() -> DriverSettings {
         guard let data = UserDefaults.standard.data(forKey: storageKey),
-              let decoded = try? JSONDecoder().decode(DriverSettings.self, from: data) else {
+              var decoded = try? JSONDecoder().decode(DriverSettings.self, from: data) else {
             return DriverSettings()
+        }
+        if decoded.cidadePadrao.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            decoded.cidadePadrao = "Maringá, PR"
         }
         return decoded
     }
