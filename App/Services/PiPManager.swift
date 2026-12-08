@@ -6,59 +6,86 @@ import SwiftUI
 import UIKit
 
 /// Gerenciador responsável por alimentar a `AVSampleBufferDisplayLayer`,
-/// ativar a sessão de áudio em background e controlar a janela flutuante do Picture-in-Picture (PiP) no padrão GigU.
-/// IMPORTANTE: Nunca defina `sampleBufferDisplayLayer.controlTimebase` manualmente, pois o
-/// `AVPictureInPictureController` gerencia o timebase internamente.
+/// manter a sessão de áudio em background e controlar a janela flutuante do Picture-in-Picture (PiP).
 final class PiPManager: NSObject, ObservableObject {
-    
+
     @Published private(set) var isPiPActive: Bool = false
     @Published private(set) var isPiPReady: Bool = false
-    
-    /// Layer de vídeo que exibe o card do Copiloto (3 Colunas GigU) e sustenta o Picture-in-Picture
+    @Published var pipAlertMessage: String? = nil
+
     let sampleBufferDisplayLayer = AVSampleBufferDisplayLayer()
-    
+
     private var pipController: AVPictureInPictureController?
     private var refreshTimer: Timer?
     private weak var viewModel: RideAssistantViewModel?
     private var possibleObservation: NSKeyValueObservation?
     private var pendingManualStart: Bool = false
     private var hasConfiguredAudioSession: Bool = false
-    
-    /// Cache do último buffer de vídeo renderizado
+    private var userRequestedStop: Bool = false
+    private var pendingRefreshScheduled: Bool = false
+
     private var cachedPixelBuffer: CVPixelBuffer?
     private var cachedFormatDescription: CMVideoFormatDescription?
     private var needsImageRedraw: Bool = true
-    
+
     deinit {
         refreshTimer?.invalidate()
         possibleObservation?.invalidate()
+        NotificationCenter.default.removeObserver(self)
     }
-    
-    /// Configura a sessão de áudio e prepara o gerador de frames
+
     func setup(with viewModel: RideAssistantViewModel) {
         self.viewModel = viewModel
         configureAudioSessionForPiP(force: true)
-        
-        // Mantém o stream vivo enviando frames constantes a cada 0.5s
+        registerAudioInterruptionObserver()
+
         refreshTimer?.invalidate()
-        refreshTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
-            self?.enqueueRenderedSwiftUIFrame(forceRedraw: false)
+        let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
+            self?.enqueueRenderedFrame(forceRedraw: false)
         }
+        RunLoop.main.add(timer, forMode: .common)
+        refreshTimer = timer
     }
-    
-    /// Chamado pela `SampleBufferLayerHostView` assim que a layer entra na `UIWindow` real do iPhone
+
     func notifyLayerMovedToWindow() {
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
             self.configureAudioSessionForPiP(force: false)
-            self.enqueueRenderedSwiftUIFrame(forceRedraw: true)
+            self.enqueueRenderedFrame(forceRedraw: true)
             self.initializePiPControllerIfNeeded()
         }
     }
-    
+
+    private func registerAudioInterruptionObserver() {
+        NotificationCenter.default.removeObserver(self, name: AVAudioSession.interruptionNotification, object: nil)
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleAudioInterruption(_:)),
+            name: AVAudioSession.interruptionNotification,
+            object: nil
+        )
+    }
+
+    @objc private func handleAudioInterruption(_ notification: Notification) {
+        guard let info = notification.userInfo,
+              let typeRaw = info[AVAudioSessionInterruptionTypeKey] as? UInt,
+              let type = AVAudioSession.InterruptionType(rawValue: typeRaw) else { return }
+
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            if type == .ended {
+                self.configureAudioSessionForPiP(force: true)
+                self.refreshNow()
+            }
+        }
+    }
+
     private func initializePiPControllerIfNeeded() {
-        guard AVPictureInPictureController.isPictureInPictureSupported() else { return }
-        
+        guard AVPictureInPictureController.isPictureInPictureSupported() else {
+            pipAlertMessage = "Picture-in-Picture não é suportado neste dispositivo."
+            return
+        }
+
         if pipController == nil {
             let contentSource = AVPictureInPictureController.ContentSource(
                 sampleBufferDisplayLayer: sampleBufferDisplayLayer,
@@ -69,7 +96,7 @@ final class PiPManager: NSObject, ObservableObject {
             controller.canStartPictureInPictureAutomaticallyFromInline = true
             controller.requiresLinearPlayback = true
             self.pipController = controller
-            
+
             possibleObservation = controller.observe(\.isPictureInPicturePossible, options: [.initial, .new]) { [weak self] ctrl, _ in
                 DispatchQueue.main.async {
                     guard let self = self else { return }
@@ -81,31 +108,34 @@ final class PiPManager: NSObject, ObservableObject {
                 }
             }
         }
-        
+
         pipController?.invalidatePlaybackState()
     }
-    
-    /// Liga ou desliga manualmente a janela flutuante quando o motorista toca no botão
+
     func togglePiP() {
-        configureAudioSessionForPiP(force: false)
-        enqueueRenderedSwiftUIFrame(forceRedraw: true)
+        pipAlertMessage = nil
+        configureAudioSessionForPiP(force: true)
+        enqueueRenderedFrame(forceRedraw: true)
         initializePiPControllerIfNeeded()
-        
+
         guard let pipController = pipController else { return }
-        
+
         if pipController.isPictureInPictureActive {
+            userRequestedStop = true
             pendingManualStart = false
             pipController.stopPictureInPicture()
         } else if pipController.isPictureInPicturePossible {
+            userRequestedStop = false
             pendingManualStart = false
             pipController.startPictureInPicture()
         } else {
+            userRequestedStop = false
             pendingManualStart = true
             pipController.invalidatePlaybackState()
             for delay in [0.15, 0.35, 0.65] {
                 DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
                     guard let self = self, let ctrl = self.pipController else { return }
-                    self.enqueueRenderedSwiftUIFrame(forceRedraw: true)
+                    self.enqueueRenderedFrame(forceRedraw: true)
                     ctrl.invalidatePlaybackState()
                     if self.pendingManualStart && ctrl.isPictureInPicturePossible {
                         self.pendingManualStart = false
@@ -115,20 +145,24 @@ final class PiPManager: NSObject, ObservableObject {
             }
         }
     }
-    
-    /// Força o redesenho imediato da View no PiP assim que o OCR detecta uma corrida nova ou mudança de estado
+
     func refreshNow() {
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
             self.needsImageRedraw = true
-            self.enqueueRenderedSwiftUIFrame(forceRedraw: true)
-            self.pipController?.invalidatePlaybackState()
+            guard !self.pendingRefreshScheduled else { return }
+            self.pendingRefreshScheduled = true
+
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+                guard let self = self else { return }
+                self.pendingRefreshScheduled = false
+                self.enqueueRenderedFrame(forceRedraw: true)
+                self.pipController?.invalidatePlaybackState()
+            }
         }
     }
-    
-    // MARK: - Sessão de Áudio obrigatória para PiP + Voz sem engasgos
-    
-    private func configureAudioSessionForPiP(force: Bool) {
+
+    func configureAudioSessionForPiP(force: Bool) {
         guard force || !hasConfiguredAudioSession else { return }
         do {
             let session = AVAudioSession.sharedInstance()
@@ -139,20 +173,18 @@ final class PiPManager: NSObject, ObservableObject {
             print("[PiPManager] Falha ao configurar AVAudioSession: \(error)")
         }
     }
-    
-    // MARK: - Geração de CMSampleBuffer (Funciona 100% em Background sobre a Uber e 100% em Pé!)
-    
-    private func enqueueRenderedSwiftUIFrame(forceRedraw: Bool) {
+
+    private func enqueueRenderedFrame(forceRedraw: Bool) {
         if forceRedraw || needsImageRedraw || cachedPixelBuffer == nil || cachedFormatDescription == nil {
             guard let viewModel = viewModel else { return }
-            // Desenho 100% UIKit/CoreGraphics: funciona com o app em segundo plano atrás da Uber
             let rendered = PiPCardRenderer.render(PiPCardRenderer.Input(
                 verdict: viewModel.currentVerdict,
-                metaAtual: viewModel.totalLucroLiquidoAceito,
-                metaTotal: viewModel.settings.metaDiariaLiquida,
-                minGanhoKm: viewModel.settings.minGanhoKmNormal,
-                minGanhoHora: viewModel.settings.minGanhoHoraNormal,
-                isTrafficMode: viewModel.isTrafficModeEnabled
+                custoPorKm: viewModel.settings.custoPorKm,
+                metaKmVerde: viewModel.settings.metaKmVerde,
+                metaHoraVerde: viewModel.settings.metaHoraVerde,
+                lucroHoje: viewModel.totalLucroLiquidoAceito,
+                metaDiaria: viewModel.settings.routine.metaLucroDiaria,
+                usarAppleMaps: viewModel.settings.usarAppleMaps
             ))
             if let (buffer, formatDesc) = buildPixelBuffer(from: rendered) {
                 cachedPixelBuffer = buffer
@@ -160,31 +192,34 @@ final class PiPManager: NSObject, ObservableObject {
             }
             needsImageRedraw = false
         }
-        
+
+        if sampleBufferDisplayLayer.status == .failed {
+            sampleBufferDisplayLayer.flush()
+        }
+
+        guard sampleBufferDisplayLayer.isReadyForMoreMediaData else { return }
+
         guard let buffer = cachedPixelBuffer,
               let formatDesc = cachedFormatDescription,
               let sampleBuffer = wrapInSampleBuffer(buffer: buffer, formatDesc: formatDesc) else {
             return
         }
-        
-        if sampleBufferDisplayLayer.status == .failed {
-            sampleBufferDisplayLayer.flush()
-        }
+
         sampleBufferDisplayLayer.enqueue(sampleBuffer)
     }
-    
+
     private func buildPixelBuffer(from image: UIImage) -> (CVPixelBuffer, CMVideoFormatDescription)? {
         guard let cgImage = image.cgImage else { return nil }
         let width = cgImage.width
         let height = cgImage.height
-        
+
         var pixelBuffer: CVPixelBuffer?
         let attrs: [CFString: Any] = [
             kCVPixelBufferCGImageCompatibilityKey: true,
             kCVPixelBufferCGBitmapContextCompatibilityKey: true,
             kCVPixelBufferIOSurfacePropertiesKey: [:]
         ]
-        
+
         let status = CVPixelBufferCreate(
             kCFAllocatorDefault,
             width,
@@ -193,12 +228,12 @@ final class PiPManager: NSObject, ObservableObject {
             attrs as CFDictionary,
             &pixelBuffer
         )
-        
+
         guard status == kCVReturnSuccess, let buffer = pixelBuffer else { return nil }
-        
+
         CVPixelBufferLockBaseAddress(buffer, [])
         defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
-        
+
         guard let context = CGContext(
             data: CVPixelBufferGetBaseAddress(buffer),
             width: width,
@@ -208,10 +243,9 @@ final class PiPManager: NSObject, ObservableObject {
             space: CGColorSpaceCreateDeviceRGB(),
             bitmapInfo: CGImageAlphaInfo.noneSkipFirst.rawValue
         ) else { return nil }
-        
-        // Em CGBitmapContext, context.draw(cgImage) sem flip já coloca o topo da imagem no byte 0 (topo do vídeo = 100% EM PÉ!)
+
         context.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
-        
+
         var formatDescription: CMVideoFormatDescription?
         CMVideoFormatDescriptionCreateForImageBuffer(
             allocator: kCFAllocatorDefault,
@@ -221,14 +255,14 @@ final class PiPManager: NSObject, ObservableObject {
         guard let formatDesc = formatDescription else { return nil }
         return (buffer, formatDesc)
     }
-    
+
     private func wrapInSampleBuffer(buffer: CVPixelBuffer, formatDesc: CMVideoFormatDescription) -> CMSampleBuffer? {
         var timingInfo = CMSampleTimingInfo(
             duration: CMTime(value: 1, timescale: 30),
             presentationTimeStamp: CMClockGetTime(CMClockGetHostTimeClock()),
             decodeTimeStamp: .invalid
         )
-        
+
         var sampleBuffer: CMSampleBuffer?
         CMSampleBufferCreateForImageBuffer(
             allocator: kCFAllocatorDefault,
@@ -240,52 +274,70 @@ final class PiPManager: NSObject, ObservableObject {
             sampleTiming: &timingInfo,
             sampleBufferOut: &sampleBuffer
         )
-        
+
         if let sb = sampleBuffer,
            let attachments = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: true) as? [NSMutableDictionary],
            let first = attachments.first {
             first[kCMSampleAttachmentKey_DisplayImmediately] = kCFBooleanTrue
         }
-        
+
         return sampleBuffer
     }
 }
 
-// MARK: - AVPictureInPictureControllerDelegate
-
 extension PiPManager: AVPictureInPictureControllerDelegate {
-    
+
     func pictureInPictureControllerDidStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
-        isPiPActive = true
-        refreshNow()
-    }
-    
-    func pictureInPictureControllerDidStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
-        isPiPActive = false
-    }
-}
-
-// MARK: - AVPictureInPictureSampleBufferPlaybackDelegate
-
-extension PiPManager: AVPictureInPictureSampleBufferPlaybackDelegate {
-    
-    func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, setPlaying playing: Bool) {
         DispatchQueue.main.async { [weak self] in
-            self?.viewModel?.isTrafficModeEnabled.toggle()
+            self?.isPiPActive = true
+            self?.pipAlertMessage = nil
             self?.refreshNow()
         }
     }
-    
+
+    func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, failedToStartPictureInPictureWithError error: Error) {
+        DispatchQueue.main.async { [weak self] in
+            self?.isPiPActive = false
+            self?.pendingManualStart = false
+            self?.pipAlertMessage = "Falha ao abrir janela PiP: \(error.localizedDescription)."
+        }
+    }
+
+    func pictureInPictureControllerDidStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            self.isPiPActive = false
+            if !self.userRequestedStop {
+                self.pipAlertMessage = "Janela PiP foi fechada pelo iOS. Toque em Ativar PiP para retomar."
+                SpeechManager.shared.postSystemWarningBanner(
+                    title: "⚠️ Janela PiP fechada",
+                    body: "Volte ao Copiloto Uber para reativar a janela flutuante."
+                )
+            }
+            self.userRequestedStop = false
+        }
+    }
+}
+
+extension PiPManager: AVPictureInPictureSampleBufferPlaybackDelegate {
+
+    func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, setPlaying playing: Bool) {
+        // Toque no Play/Pause do PiP limpa o card atual para "Aguardando corrida"
+        DispatchQueue.main.async { [weak self] in
+            self?.viewModel?.clearCurrentVerdict()
+        }
+    }
+
     func pictureInPictureControllerTimeRangeForPlayback(_ pictureInPictureController: AVPictureInPictureController) -> CMTimeRange {
-        return CMTimeRange(start: .negativeInfinity, duration: .positiveInfinity)
+        CMTimeRange(start: .negativeInfinity, duration: .positiveInfinity)
     }
-    
+
     func pictureInPictureControllerIsPlaybackPaused(_ pictureInPictureController: AVPictureInPictureController) -> Bool {
-        return false
+        false
     }
-    
+
     func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, didTransitionToRenderSize newRenderSize: CMVideoDimensions) {}
-    
+
     func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, skipByInterval skipInterval: CMTime, completion completionHandler: @escaping () -> Void) {
         completionHandler()
     }

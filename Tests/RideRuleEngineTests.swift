@@ -1,206 +1,137 @@
 import XCTest
 @testable import UberDriverHelper
 
-/// Suíte de Testes Unitários (XCTest) para validar o Parser Regex, as Regras de Decisão,
-/// a integração com o Apple Maps (MapKit) e o Motor de Aprendizado de Máquina (IA Local).
-final class RideRuleEngineTests: XCTestCase {
-    
-    private var engine: RideRuleEngine!
-    private var defaultSettings: RideSettings!
-    
-    override func setUp() {
-        super.setUp()
-        engine = RideRuleEngine()
-        defaultSettings = RideSettings()
+final class RideEvaluatorTests: XCTestCase {
+
+    private let parser = RideParser()
+    private let evaluator = RideEvaluator()
+
+    func testCustoPorKmPadraoGigU() {
+        var settings = DriverSettings()
+        settings.routine.diasPorSemana = 5
+        settings.routine.horasPorDia = 8
+        settings.routine.kmPorDia = 200
+        settings.routine.metaLucroSemanal = 1000
+
+        settings.costs.usarCustoManual = false
+        settings.costs.consumoKmL = 10.0
+        settings.costs.precoCombustivel = 6.00 // R$ 0,60/km
+        settings.costs.parcelaOuAluguelMensal = 0
+        settings.costs.seguroMensal = 200
+        settings.costs.ipvaLicenciamentoMensal = 150
+        settings.costs.manutencaoMensal = 400
+        settings.costs.outrosCustosMensais = 0
+
+        // 5 * 200 * 4.33 = 4330 km/mês; Fixos = 750 -> ~0.173/km; Total ≈ 0.773/km
+        XCTAssertEqual(settings.costs.custoCombustivelPorKm, 0.60, accuracy: 0.001)
+        XCTAssertEqual(settings.custoPorKm, 0.773, accuracy: 0.01)
     }
-    
-    // MARK: - 1. Testes de Extração Regex (Parser OCR)
-    
-    func testParseStandardRideOCR() {
+
+    func testParserSomaEmbarqueEViagem() {
         let ocr = """
-        R$ 12,91
-        Est. de R$3,49/km
-        4,97 (254) Verificado
-        2 min (0.4 km) Av. Maringá, Jardim Verão
-        9 minutos (3.3 km) Avenida João de Barro
+        UberX
+        R$ 20,00
+        4,90 (120)
+        5 min (2,0 km)
+        Rua A, 100
+        15 min (8,0 km)
+        Rua B, 200
         """
-        
-        guard let data = engine.parseOCRText(ocr) else {
-            XCTFail("Falha ao extrair dados do OCR padrão.")
-            return
-        }
-        
-        XCTAssertEqual(data.valorTotal, 12.91, accuracy: 0.01)
-        XCTAssertEqual(data.tempoTotal, 11.0, accuracy: 0.01)
-        XCTAssertEqual(data.kmTotal, 3.7, accuracy: 0.01)
-        XCTAssertEqual(data.notaPassageiro ?? 0.0, 4.97, accuracy: 0.01)
-        XCTAssertTrue(data.passageiroVerificado)
+        let ride = parser.parse(ocr)
+        XCTAssertNotNil(ride)
+        XCTAssertEqual(ride?.kmTotal ?? 0, 10.0, accuracy: 0.01)
+        XCTAssertEqual(ride?.tempoTotalMin ?? 0, 20.0, accuracy: 0.01)
+        XCTAssertEqual(ride?.ganhoPorKm ?? 0, 2.00, accuracy: 0.01)
+        XCTAssertEqual(ride?.ganhoPorHora() ?? 0, 60.00, accuracy: 0.01)
     }
-    
-    // MARK: - 2. Testes do Apple Maps (MapKit Traffic Verification)
-    
-    func testAppleMapsCorrectsUberOverestimatedTime() {
-        // Na Uber: 2 km levando 20 min (R$ 10,00 -> daria R$ 30/h e reprovaria no trânsito)
-        // No Apple Maps: trânsito livre, leva apenas 6 min reais (R$ 100/h!)
-        let ocr = """
-        R$ 10,00
-        4,96 (210) Verificado
-        2 min (1.0 km) Av. Brasil, Centro
-        18 minutos (1.0 km) Av. São Paulo, Zona 1
-        """
-        let data = try! XCTUnwrap(engine.parseOCRText(ocr))
-        let mapVerification = MapTrafficVerification(
-            appleMapsTotalMinutes: 6.0,
-            appleMapsTotalKm: 2.0,
-            minutesDifferenceFromUber: -14.0
+
+    func testSemaforoVerde() {
+        var settings = DriverSettings()
+        settings.costs.usarCustoManual = true
+        settings.costs.custoManualPorKm = 0.80
+        settings.metaKmVerde = 2.00
+        settings.metaHoraVerde = 40.00
+
+        let ride = RideData(
+            valorTotal: 22.00,
+            tempoBuscaMin: 3,
+            kmBusca: 1.0,
+            enderecoBusca: "Rua A",
+            tempoViagemMin: 17,
+            kmViagem: 9.0,
+            enderecoDestino: "Rua B",
+            temParada: false,
+            notaPassageiro: 4.95,
+            numeroViagensPassageiro: 80,
+            passageiroVerificado: true,
+            tarifaDinamicaTexto: nil,
+            valorDinamica: nil
         )
-        
-        let verdict = engine.evaluate(
-            ride: data,
-            isTrafficModeEnabled: false,
-            settings: defaultSettings,
-            mapVerification: mapVerification
-        )
-        
-        XCTAssertEqual(verdict.status, .approved)
-        XCTAssertTrue(verdict.message.contains("MAPS TOP"))
-    }
-    
-    func testAppleMapsDetectsHiddenTrafficTrap() {
-        // Na Uber: 10 min (R$ 11,00 -> pareceria R$ 66/h)
-        // No Apple Maps: engarrafamento real de 22 min (cai para R$ 30/h < R$ 35/h!)
-        let ocr = """
-        R$ 11,00
-        4,95 (180) Verificado
-        2 min (0.8 km) Av. Colombo
-        8 minutos (3.2 km) Av. Morangueira
-        """
-        let data = try! XCTUnwrap(engine.parseOCRText(ocr))
-        let mapVerification = MapTrafficVerification(
-            appleMapsTotalMinutes: 22.0,
-            appleMapsTotalKm: 4.0,
-            minutesDifferenceFromUber: 12.0
-        )
-        
-        let verdict = engine.evaluate(
-            ride: data,
-            isTrafficModeEnabled: false,
-            settings: defaultSettings,
-            mapVerification: mapVerification
-        )
-        
-        XCTAssertEqual(verdict.status, .rejected)
-        XCTAssertTrue(verdict.message.contains("MAPS TRÂNSITO"))
-    }
-    
-    // MARK: - 3. Testes do Aprendizado de Máquina (AdaptiveLearningEngine)
-    
-    func testLearnedDangerZoneRejected() {
-        let ocr = """
-        R$ 18,00
-        4,95 (120) Verificado
-        2 min (0.5 km) Av. Brasil
-        10 minutos (5.0 km) Rua A, Jardim Olímpico
-        """
-        let data = try! XCTUnwrap(engine.parseOCRText(ocr))
-        let insight = LearnedRideInsight(
-            regionName: "Jardim Olímpico",
-            isLearnedDanger: true,
-            isLearnedDeadhead: false,
-            averageWaitMinutes: 0
-        )
-        
-        let verdict = engine.evaluate(
-            ride: data,
-            isTrafficModeEnabled: false,
-            settings: defaultSettings,
-            learnedInsight: insight
-        )
-        
-        XCTAssertEqual(verdict.status, .rejected)
-        XCTAssertTrue(verdict.message.contains("VOCÊ EVITA"))
-    }
-    
-    func testLearnedDeadheadZoneRejectedWhenLowKmPay() {
-        let ocr = """
-        R$ 14,00
-        4,93 (90) Verificado
-        3 min (1.0 km) Centro
-        12 minutos (8.0 km) Rodovia, Parque Industrial
-        """
-        let data = try! XCTUnwrap(engine.parseOCRText(ocr))
-        let insight = LearnedRideInsight(
-            regionName: "Parque Industrial",
-            isLearnedDanger: false,
-            isLearnedDeadhead: true,
-            averageWaitMinutes: 22.0
-        )
-        
-        let verdict = engine.evaluate(
-            ride: data,
-            isTrafficModeEnabled: false,
-            settings: defaultSettings,
-            learnedInsight: insight
-        )
-        
-        XCTAssertEqual(verdict.status, .rejected)
-        XCTAssertTrue(verdict.message.contains("VOLTA VAZIA"))
-    }
-    
-    // MARK: - 4. Testes da Calibragem Maringá • Sarandi • Marialva
-    
-    func testMaringaToSarandiDoesNotChargeDeadheadReturn() {
-        let ocr = """
-        R$ 20,35
-        4,94 (190) Verificado
-        2 min (0.8 km) Av. Colombo, Zona 7
-        16 minutos (10.2 km) Av. Londrina, Sarandi
-        """
-        let data = try! XCTUnwrap(engine.parseOCRText(ocr))
-        let verdict = engine.evaluate(ride: data, isTrafficModeEnabled: false, settings: defaultSettings)
-        
+
+        let verdict = evaluator.evaluate(ride: ride, settings: settings)
         XCTAssertEqual(verdict.status, .approved)
     }
-    
-    func testSarandiToMaringaDetectedAsPaidReturnToBase() {
-        let ocr = """
-        R$ 16,50
-        4,92 (140) Verificado
-        2 min (0.7 km) Av. Maringá, Sarandi
-        16 minutos (10.3 km) Av. Brasil, Zona 1, Maringá
-        """
-        let data = try! XCTUnwrap(engine.parseOCRText(ocr))
-        let verdict = engine.evaluate(ride: data, isTrafficModeEnabled: false, settings: defaultSettings)
-        
-        XCTAssertEqual(verdict.status, .goingHome)
-        XCTAssertTrue(verdict.message.contains("VOLTA P/ MARINGÁ"))
-    }
-    
-    func testMaringaToMarialvaStandardRideRejectedByDeadheadMath() {
-        let ocr = """
-        R$ 26,00
-        4,95 (310) Verificado
-        3 min (1.0 km) Av. Brasil, Centro
-        21 minutos (17.0 km) Centro, Marialva
-        """
-        let data = try! XCTUnwrap(engine.parseOCRText(ocr))
-        let verdict = engine.evaluate(ride: data, isTrafficModeEnabled: false, settings: defaultSettings)
-        
+
+    func testAppleMapsReprovaQuandoUberSubestimaTempo() {
+        var settings = DriverSettings()
+        settings.costs.usarCustoManual = true
+        settings.costs.custoManualPorKm = 0.80
+        settings.metaKmVerde = 2.00
+        settings.metaKmAmarelo = 1.60
+        settings.metaHoraVerde = 40.00
+        settings.metaHoraAmarelo = 30.00
+        settings.usarAppleMaps = true
+
+        // Na Uber: R$ 20 / 20 min = R$ 60/h (parece Verde!)
+        let ride = RideData(
+            valorTotal: 20.00,
+            tempoBuscaMin: 4,
+            kmBusca: 1.5,
+            enderecoBusca: "Rua A",
+            tempoViagemMin: 16,
+            kmViagem: 8.5,
+            enderecoDestino: "Rua B",
+            temParada: false,
+            notaPassageiro: 4.90,
+            numeroViagensPassageiro: 50,
+            passageiroVerificado: true,
+            tarifaDinamicaTexto: nil,
+            valorDinamica: nil
+        )
+
+        // Mas o Apple Maps vê trânsito pesado: 45 min no total -> R$ 26,66/h (< R$ 30/h mínimo!)
+        let maps = MapTrafficVerification(
+            appleMapsTotalMinutes: 45.0,
+            appleMapsTotalKm: 10.0,
+            minutesDifferenceFromUber: 25.0
+        )
+
+        let verdict = evaluator.evaluate(ride: ride, settings: settings, mapVerification: maps)
         XCTAssertEqual(verdict.status, .rejected)
-        XCTAssertTrue(verdict.message.contains("VOLTA VAZIA (MARIALVA)"))
+        XCTAssertTrue(verdict.usedAppleMaps)
     }
-    
-    func testMaringaToMarialvaHighValueRideApprovedEvenWithDeadheadMath() {
-        let ocr = """
-        R$ 42,00
-        4,98 (420) Verificado
-        3 min (1.0 km) Av. Brasil, Centro
-        21 minutos (17.0 km) Centro, Marialva
-        """
-        let data = try! XCTUnwrap(engine.parseOCRText(ocr))
-        let verdict = engine.evaluate(ride: data, isTrafficModeEnabled: false, settings: defaultSettings)
-        
-        XCTAssertEqual(verdict.status, .approved)
-        XCTAssertTrue(verdict.message.contains("MARIALVA TOP"))
+
+    func testZonaDeRiscoBloqueiaImediatamente() {
+        var settings = DriverSettings()
+        settings.zonasDeRisco = ["Bairro X"]
+
+        let ride = RideData(
+            valorTotal: 50.00,
+            tempoBuscaMin: 2,
+            kmBusca: 0.5,
+            enderecoBusca: "Centro",
+            tempoViagemMin: 10,
+            kmViagem: 5.0,
+            enderecoDestino: "Rua 1, Bairro X",
+            temParada: false,
+            notaPassageiro: 5.0,
+            numeroViagensPassageiro: 200,
+            passageiroVerificado: true,
+            tarifaDinamicaTexto: nil,
+            valorDinamica: nil
+        )
+
+        let verdict = evaluator.evaluate(ride: ride, settings: settings)
+        XCTAssertEqual(verdict.status, .rejected)
     }
 }
