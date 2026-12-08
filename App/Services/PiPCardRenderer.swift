@@ -84,9 +84,9 @@ enum PiPCardRenderer {
         } else {
             boxColor = statusColor
             boxes = [
-                ("R$ / KM", verdict.ganhoPorKmText, "Líq \(verdict.lucroPorKmText)"),
+                ("R$ / KM", "\(verdict.ganhoPorKmText)/km", "Líq \(verdict.lucroPorKmText)"),
                 ("R$ / HORA", verdict.ganhoPorHoraText, "Líq \(verdict.lucroPorHoraText)"),
-                ("LUCRO LÍQ.", verdict.lucroLiquidoText, "Bruto \(verdict.valorBrutoText)")
+                ("LUCRO LÍQ.", "Líq \(verdict.lucroLiquidoText)", "Bruto: \(verdict.valorBrutoText.replacingOccurrences(of: "R$ ", with: ""))")
             ]
         }
 

@@ -5,17 +5,25 @@ import Foundation
 final class RideParser {
 
     func parse(_ rawText: String) -> RideData? {
-        // 1. Remove linhas residuais do próprio PiP ou banner
+        // 1. Remove linhas residuais do próprio PiP ou banner (preservando termos reais da Uber como "Tem parada")
         let cleanedLines = rawText
             .components(separatedBy: .newlines)
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { line in
                 guard !line.isEmpty else { return false }
+                if line.contains("⏱") || line.contains("→") { return false }
                 let up = line.uppercased()
-                if up.contains("R$ / KM") || up.contains("R$ / HORA") || up.contains("LUCRO LÍQ") || up.contains("LUCRO LIQ") { return false }
-                if up.contains("CUSTO / KM") || up.contains("META VERDE") || up.contains("HOJE LÍQ") || up.contains("COMPENSA •") { return false }
-                if up.contains("PERIGO:") || up.contains("ZONA DE RISCO") || up.contains("PREJUÍZO:") || up.contains("AGUARDANDO CORRIDA") { return false }
-                if up.contains("COPILOTO UBER") || up.contains("MAPS ON") || up.contains("MAPS OFF") { return false }
+                let pipTokens = [
+                    "R$ / KM", "R$ / HORA", "LUCRO LÍQ", "LUCRO LIQ", "LUCRO LIVRE",
+                    "CUSTO / KM", "META VERDE", "HOJE LÍQ", "HOJE LIQ", "META MÍN:",
+                    "COMPENSA •", "NÃO COMPENSA", "NAO COMPENSA", "AVALIAR:", "BAIXO:", "LENTO:",
+                    "PERIGO:", "ZONA DE RISCO:", "PREJUÍZO:", "PREJUIZO:", "AGUARDANDO CORRIDA",
+                    "COPILOTO UBER", "MAPS ON", "MAPS OFF", "BUSCA LONGA (", "RECUSAR: PARADA",
+                    "NOTA BAIXA (", "BRUTO:", "LÍQ R$", "LIQ R$", "LÍQ -R$", "LIQ -R$",
+                    "SEU VEÍCULO", "SEU VEICULO"
+                ]
+                if pipTokens.contains(where: { up.contains($0) }) { return false }
+                if up.contains("• BUSCA ") && up.contains("KM") { return false }
                 return true
             }
 

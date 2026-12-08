@@ -154,4 +154,75 @@ final class RideEvaluatorTests: XCTestCase {
         let verdict = evaluator.evaluate(ride: ride, settings: settings)
         XCTAssertEqual(verdict.status, .rejected)
     }
+
+    func testParserIgnoraCardDoProprioPiP() {
+        // Simula o OCR lendo APENAS a janela do PiP na tela (sem card da Uber)
+        let pipOnlyText = """
+        COMPENSA • 74% LÍQ.
+        ★ 4,97 (254) ✓
+        R$ / KM
+        R$ 3,49/km
+        Líq R$ 2,64/km
+        R$ / HORA
+        R$ 70/h
+        Líq R$ 53/h
+        LUCRO LÍQ.
+        Líq R$ 9,76
+        Bruto: 12,91
+        ⏱ 11 min (3,7 km) • Busca 0,4 km
+        → Av. Brasil, Centro
+        """
+        XCTAssertNil(parser.parse(pipOnlyText), "O parser nunca deve interpretar o próprio card do PiP como corrida!")
+    }
+
+    func testParserIgnoraPiPMisturadoComCardUber() {
+        // Simula o PiP no topo + card real da Uber embaixo no mesmo frame do OCR
+        let mixedText = """
+        COMPENSA • 74% LÍQ.
+        R$ / KM
+        R$ 3,49/km
+        LUCRO LÍQ.
+        Líq R$ 9,76
+        Bruto: 12,91
+        ⏱ 11 min (3,7 km) • Busca 0,4 km
+        → Av. Brasil, Centro
+        R$ 12,91
+        4,97 (254) Verificado
+        2 min (0.4 km) Av. Maringá, Jardim Verão
+        9 minutos (3.3 km) Av. Brasil, Centro
+        """
+        guard let data = parser.parse(mixedText) else {
+            XCTFail("Devia ignorar o PiP e ler apenas o card real da Uber.")
+            return
+        }
+        XCTAssertEqual(data.valorTotal, 12.91, accuracy: 0.01)
+        XCTAssertEqual(data.kmBusca, 0.4, accuracy: 0.01)
+        XCTAssertEqual(data.kmViagem, 3.3, accuracy: 0.01)
+        XCTAssertEqual(data.tempoTotalMin, 11.0, accuracy: 0.01)
+    }
+
+    func testParserPreservaDeteccaoDeParadaDaUberComPiPNaTela() {
+        let mixedWithStop = """
+        COMPENSA • 74% LÍQ.
+        R$ / KM
+        R$ 3,49/km
+        LUCRO LÍQ.
+        Líq R$ 9,76
+        Bruto: 12,91
+        ⏱ 11 min (3,7 km) • Busca 0,4 km
+        → Av. Brasil, Centro
+        R$ 18,50
+        Tem parada
+        4,95 (120) Verificado
+        3 min (1.0 km) Rua da Recompensa, 100
+        12 minutos (5.0 km) Av. Brasil, Centro
+        """
+        guard let data = parser.parse(mixedWithStop) else {
+            XCTFail("Devia ler a corrida da Uber com parada normalmente.")
+            return
+        }
+        XCTAssertEqual(data.valorTotal, 18.50, accuracy: 0.01)
+        XCTAssertTrue(data.temParada, "O filtro do PiP nunca deve apagar a indicação de parada da Uber!")
+        XCTAssertTrue(data.enderecoBusca.contains("Recompensa"))
+    }
 }

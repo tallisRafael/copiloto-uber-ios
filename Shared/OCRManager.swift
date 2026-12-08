@@ -1,4 +1,5 @@
 import Foundation
+import CoreGraphics
 import Vision
 import CoreMedia
 import CoreVideo
@@ -92,10 +93,55 @@ final class OCRManager {
                     
                     let observations = (request.results as? [VNRecognizedTextObservation]) ?? []
                     
+                    // CAMADA 1 (BLOQUEIO ESPACIAL DO PIP):
+                    // Detecta as observações que pertencem à nossa janela PiP (em qualquer lugar da tela
+                    // onde o motorista a tenha arrastado) e calcula o retângulo (CGRect) ocupado pelo PiP
+                    // para descartar TODOS os textos e números soltos que estejam dentro dele!
+                    let pipAnchorBoxes: [CGRect] = observations.compactMap { obs in
+                        guard let str = obs.topCandidates(1).first?.string else { return nil }
+                        return self.isPiPAnchorText(str) ? obs.boundingBox : nil
+                    }
+                    
+                    let pipExclusionRect: CGRect? = {
+                        guard let seedBox = pipAnchorBoxes.first else { return nil }
+                        let seedY = seedBox.midY
+                        var unionRect = seedBox
+                        // Agrupa apenas âncoras dentro da mesma janela PiP (evita esticar até o card da Uber)
+                        for box in pipAnchorBoxes.dropFirst() where abs(box.midY - seedY) <= 0.22 {
+                            unionRect = unionRect.union(box)
+                        }
+                        let expandedX = max(0.0, unionRect.minX - 0.08)
+                        let expandedMaxX = min(1.0, unionRect.maxX + 0.08)
+                        let rawMinY = max(0.0, unionRect.minY - 0.11)
+                        let rawMaxY = min(1.0, unionRect.maxY + 0.09)
+                        // Trava de segurança: a janela PiP nunca ultrapassa 30% da altura da tela
+                        let maxAllowedHeight: CGFloat = 0.30
+                        let clampedHeight = min(maxAllowedHeight, max(0.0, rawMaxY - rawMinY))
+                        let centerY = (rawMinY + rawMaxY) / 2.0
+                        let finalMinY = max(0.0, min(1.0 - clampedHeight, centerY - clampedHeight / 2.0))
+                        return CGRect(
+                            x: expandedX,
+                            y: finalMinY,
+                            width: max(0.0, expandedMaxX - expandedX),
+                            height: clampedHeight
+                        )
+                    }()
+                    
+                    // Filtra qualquer observação cujo centro caia dentro da área ocupada pelo nosso PiP
+                    let nonPiPObservations = observations.filter { obs in
+                        if let exclusion = pipExclusionRect {
+                            let center = CGPoint(x: obs.boundingBox.midX, y: obs.boundingBox.midY)
+                            if exclusion.contains(center) {
+                                return false
+                            }
+                        }
+                        return true
+                    }
+                    
                     // ORDENAÇÃO TOP-TO-BOTTOM, LEFT-TO-RIGHT (CRÍTICO):
                     // O Vision não garante ordem visual. No sistema normalizado do Vision, Y=1 é topo e Y=0 é base.
                     // Ordenar garante que a 1ª perna seja sempre Busca (embarque) e a 2ª seja sempre Viagem (destino).
-                    let sortedObservations = observations.sorted { lhs, rhs in
+                    let sortedObservations = nonPiPObservations.sorted { lhs, rhs in
                         let yDiff = lhs.boundingBox.midY - rhs.boundingBox.midY
                         if abs(yDiff) > 0.018 {
                             return lhs.boundingBox.midY > rhs.boundingBox.midY
@@ -107,18 +153,10 @@ final class OCRManager {
                         observation.topCandidates(1).first?.string
                     }
                     
-                    // FILTRO CRÍTICO ANTI-FEEDBACK LOOP:
-                    // Remove do OCR qualquer linha que venha do nosso próprio PiP ou Banner de Notificação,
-                    // evitando que o app leia a si mesmo em loop infinito e infle os números!
+                    // CAMADA 2 (FILTRO TEXTUAL ANTI-FEEDBACK LOOP):
+                    // Remove qualquer linha residual do próprio PiP ou Banner de Notificação.
                     let filteredLines = recognizedLines.filter { line in
-                        let up = line.uppercased()
-                        if up.contains("GANHO / KM") || up.contains("GANHO / HORA") || up.contains("LUCRO LIVRE") || up.contains("LÍQ / KM") { return false }
-                        if up.contains("R$ / KM") || up.contains("R$ / HORA") || up.contains("LUCRO LÍQ") || up.contains("LUCRO LIQ") { return false }
-                        if up.contains("CUSTO / KM") || up.contains("META VERDE") || up.contains("HOJE LÍQ") || up.contains("COMPENSA •") { return false }
-                        if up.contains("CILADA:") || up.contains("PERIGO:") || up.contains("ZONA DE RISCO") || up.contains("PREJUÍZO") { return false }
-                        if up.contains("LÍQ R$") || up.contains("LIQ R$") || up.contains("BUSCA LONGA") { return false }
-                        if up.contains("COPILOTO UBER") || up.contains("AGUARDANDO CORRIDA") { return false }
-                        return true
+                        !self.isPiPResidualLine(line)
                     }
                     
                     let fullText = filteredLines.joined(separator: "\n")
@@ -152,6 +190,38 @@ final class OCRManager {
                 }
             }
         }
+    }
+    
+    // MARK: - Detecção de Âncoras e Linhas do Próprio PiP (Anti-Feedback Loop)
+    
+    /// Rótulos estruturais exclusivos das 3 caixas internas do nosso PiP (jamais aparecem no card da Uber nem em ruas)
+    private func isPiPAnchorText(_ line: String) -> Bool {
+        let up = line.uppercased()
+        let anchors = [
+            "R$ / KM", "R$ / HORA",
+            "LUCRO LÍQ", "LUCRO LIQ", "LUCRO LIVRE",
+            "CUSTO / KM", "META VERDE", "HOJE LÍQ", "HOJE LIQ",
+            "MAPS ON", "MAPS OFF", "COPILOTO UBER",
+            "AGUARDANDO CORRIDA", "SEU VEÍCULO", "SEU VEICULO",
+            "BRUTO:", "LÍQ R$", "LIQ R$", "LÍQ -R$", "LIQ -R$"
+        ]
+        return anchors.contains { up.contains($0) }
+    }
+    
+    /// Filtro textual secundário para qualquer linha residual do PiP ou Banner de Notificação (sem apagar "parada" da Uber)
+    private func isPiPResidualLine(_ line: String) -> Bool {
+        if isPiPAnchorText(line) { return true }
+        let up = line.uppercased()
+        if line.contains("⏱") || line.contains("→") { return true }
+        let exactPrefixes = [
+            "COMPENSA •", "NÃO COMPENSA", "NAO COMPENSA",
+            "PREJUÍZO:", "PREJUIZO:", "AVALIAR:", "BAIXO:", "LENTO:",
+            "ZONA DE RISCO:", "BUSCA LONGA (", "RECUSAR: PARADA",
+            "NOTA BAIXA (", "GANHO / KM", "GANHO / HORA", "META MÍN:"
+        ]
+        if exactPrefixes.contains(where: { up.contains($0) }) { return true }
+        if up.contains("• BUSCA ") && up.contains("KM") { return true }
+        return false
     }
     
     // MARK: - Deduplicação e Detecção Automática de Aceite vs. Recusa na Tela da Uber
