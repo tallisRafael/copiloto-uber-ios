@@ -14,7 +14,18 @@ jobs:
       - name: 1. Baixar código do projeto
         uses: actions/checkout@v4
 
-      - name: 2. Gerar projeto Xcode (.xcodeproj) automaticamente
+      - name: 2. Executar Testes Unitários Reais em Swift (Motor de Produção)
+        run: |
+          swiftc -parse-as-library -sdk $(xcrun --sdk macosx --show-sdk-path) \
+            Tests/VerifyEngineCLI.swift \
+            App/Models/DriverSettings.swift \
+            App/Models/RideModels.swift \
+            App/Engine/RideParser.swift \
+            App/Engine/RideEvaluator.swift \
+            -o /tmp/verify_engine
+          /tmp/verify_engine
+
+      - name: 3. Gerar projeto Xcode (.xcodeproj) automaticamente
         run: |
           command -v xcodegen || brew install xcodegen
           xcodegen generate

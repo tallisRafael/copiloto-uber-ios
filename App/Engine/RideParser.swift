@@ -83,86 +83,82 @@ final class RideParser {
         )
     }
 
-    // MARK: - Extração Segura e Tolerante do Preço da Corrida
+    // MARK: - Extração Segura e Multilinha do Preço da Corrida
 
     private func extractRidePrice(from lines: [String], fullText: String) -> Double? {
-        let rateSuffixPattern = #"^\s*(?:\/|por\s+)\s*(?:k[mr]n?|h(?:ora)?)"#
-        // Nota: NÃO usa \b antes de R?[$S], pois '$' não é caractere de palavra e \b falharia em "$ 12,91" no início da linha!
-        // Aceita R$, RS, R5 ou $, com ou sem espaço ao redor da vírgula ("R$ 12, 91", "$ 12.91", "R$ 15,00", "R$ 14 90").
-        let priceRegex = try? NSRegularExpression(
-            pattern: #"(?<!\+)(?:R\s*[\$S5]|\$)\s*(\d{1,4}(?:\s*[.,]\s*\d{2}|\s+\d{2})?)\b"#,
-            options: [.caseInsensitive]
-        )
+        // 1ª PRIORIDADE (MULTILINHA — IGUAL AO 12c035d QUE FUNCIONAVA NO IPHONE!):
+        // No card da Uber, o Vision frequentemente coloca "R$" numa linha e "12,91" na linha de baixo ("R$\n12,91")!
+        // Rodar apenas linha-a-linha falhava quando o "R$" vinha separado por quebra de linha.
+        let multilinePricePattern = #"(?<!\+)(?:R\s*[\$S5]|\$)\s*[\r\n]*\s*(\d{1,4}(?:\s*[.,]\s*\d{2}|\s+\d{2}))(?!\s*(?:\/|por\s+)\s*(?:k[mr]n?|h))"#
+        if let multiRegex = try? NSRegularExpression(pattern: multilinePricePattern, options: [.caseInsensitive]) {
+            let nsRange = NSRange(fullText.startIndex..<fullText.endIndex, in: fullText)
+            for match in multiRegex.matches(in: fullText, options: [], range: nsRange) {
+                guard match.numberOfRanges > 1,
+                      let fullR = Range(match.range(at: 0), in: fullText),
+                      let valR = Range(match.range(at: 1), in: fullText) else { continue }
 
-        var candidates: [Double] = []
-
-        if let regex = priceRegex {
-            for (idx, line) in lines.enumerated() {
-                let lowerLine = line.lowercased()
-                if lowerLine.contains("/km") || lowerLine.contains("/krn") || lowerLine.contains("/ km")
-                    || lowerLine.contains("/hora") || lowerLine.contains("/ hora") || lowerLine.contains("/h")
-                    || lowerLine.contains("por km") || lowerLine.contains("por hora") {
+                // Garante que não é bônus dinâmico "+ R$ 3,50" nem "Inclui +R$"
+                let prefixStart = fullText.index(fullR.lowerBound, offsetBy: -10, limitedBy: fullText.startIndex) ?? fullText.startIndex
+                let prefix = fullText[prefixStart..<fullR.lowerBound].trimmingCharacters(in: .whitespaces)
+                if prefix.hasSuffix("+") || prefix.lowercased().hasSuffix("inclui") {
                     continue
                 }
 
-                let nsRange = NSRange(line.startIndex..<line.endIndex, in: line)
-                let matches = regex.matches(in: line, options: [], range: nsRange)
+                if let parsed = parseNormalizedPrice(String(fullText[valR])) {
+                    return parsed
+                }
+            }
+        }
 
-                for match in matches {
-                    guard match.numberOfRanges > 1,
-                          let fullRange = Range(match.range(at: 0), in: line),
-                          let valRange = Range(match.range(at: 1), in: line) else { continue }
+        // 2ª PRIORIDADE: Caso um badge lateral (ex: "R$\nExclusivo\n12,91") entre entre o "R$" e o número,
+        // ou o Vision não leia o "R$" pequeno e sobre o preço decimal isolado ("12,91") antes dos trechos!
+        let rateSuffixPattern = #"^\s*(?:\/|por\s+)\s*(?:k[mr]n?|h(?:ora)?)"#
+        if let standaloneRegex = try? NSRegularExpression(pattern: #"^\s*(\d{1,3})\s*[.,]\s*(\d{2})\s*$"#) {
+            let hasCurrencyOrUberCue = fullText.contains("R$") || fullText.contains("RS") || fullText.contains("$")
+                || fullText.lowercased().contains("aceitar") || fullText.lowercased().contains("uber")
+                || fullText.lowercased().contains("exclusivo") || fullText.lowercased().contains("verificado")
 
-                    let prefixText = line[..<fullRange.lowerBound].trimmingCharacters(in: .whitespaces)
-                    if prefixText.hasSuffix("+") || lowerLine.contains("inclui +") {
-                        continue
-                    }
-
-                    let afterInLine = String(line[fullRange.upperBound...])
+            if hasCurrencyOrUberCue {
+                for (idx, line) in lines.enumerated() {
                     let nextLine = (idx + 1 < lines.count) ? lines[idx + 1] : ""
-                    let trailingContext = afterInLine.trimmingCharacters(in: .whitespaces).isEmpty ? nextLine : afterInLine
-                    if trailingContext.range(of: rateSuffixPattern, options: [.regularExpression, .caseInsensitive]) != nil {
+                    if nextLine.range(of: rateSuffixPattern, options: [.regularExpression, .caseInsensitive]) != nil {
                         continue
                     }
-
-                    var rawNumber = String(line[valRange]).trimmingCharacters(in: .whitespaces)
-                    // Normaliza "12, 91" -> "12.91" e "12 91" -> "12.91"
-                    rawNumber = rawNumber.replacingOccurrences(of: #"\s*[.,]\s*"#, with: ".", options: .regularExpression)
-                    if let spaceRegex = try? NSRegularExpression(pattern: #"^(\d{1,4})\s+(\d{2})$"#) {
-                        let r = NSRange(rawNumber.startIndex..<rawNumber.endIndex, in: rawNumber)
-                        rawNumber = spaceRegex.stringByReplacingMatches(in: rawNumber, options: [], range: r, withTemplate: "$1.$2")
-                    }
-
-                    if let val = Double(rawNumber), val >= 4.5, val <= 1500.0 {
-                        candidates.append(val)
+                    let nsRange = NSRange(line.startIndex..<line.endIndex, in: line)
+                    if let m = standaloneRegex.firstMatch(in: line, options: [], range: nsRange),
+                       let r1 = Range(m.range(at: 1), in: line),
+                       let r2 = Range(m.range(at: 2), in: line),
+                       let val = Double("\(line[r1]).\(line[r2])"),
+                       val > 5.05, val <= 1500.0 {
+                        return val
                     }
                 }
             }
         }
 
-        if let first = candidates.first {
-            return first
-        }
-
-        // Fallback: Às vezes o "R$" pequeno no canto da fonte gigante da Uber não é lido pelo Vision,
-        // sobrando uma linha isolada apenas com o preço decimal ("14,90") em um card com "Aceitar"/"UberX"/"Exclusivo".
-        let lowerFull = fullText.lowercased()
-        let hasStrongUberCue = lowerFull.contains("aceitar") || lowerFull.contains("uber") || lowerFull.contains("exclusivo") || lowerFull.contains("radar")
-        if hasStrongUberCue,
-           let standaloneRegex = try? NSRegularExpression(pattern: #"^\s*(\d{1,3})\s*[.,]\s*(\d{2})\s*$"#) {
-            for line in lines {
-                let nsRange = NSRange(line.startIndex..<line.endIndex, in: line)
-                if let m = standaloneRegex.firstMatch(in: line, options: [], range: nsRange),
-                   let r1 = Range(m.range(at: 1), in: line),
-                   let r2 = Range(m.range(at: 2), in: line),
-                   let val = Double("\(line[r1]).\(line[r2])"),
-                   val > 5.05, val <= 1500.0 {
-                    return val
-                }
+        // 3ª PRIORIDADE: Valor inteiro precedido explicitamente por R$ (ex: "R$ 15")
+        if let intPriceRegex = try? NSRegularExpression(pattern: #"(?<!\+)(?:R\s*[\$S5])\s*[\r\n]*\s*(\d{1,4})\b(?!\s*(?:[.,]\d|\/|k[mr]n?|h|min))"# , options: [.caseInsensitive]) {
+            let nsRange = NSRange(fullText.startIndex..<fullText.endIndex, in: fullText)
+            if let m = intPriceRegex.firstMatch(in: fullText, options: [], range: nsRange),
+               let r1 = Range(m.range(at: 1), in: fullText),
+               let val = Double(fullText[r1]),
+               val >= 5.0, val <= 1500.0 {
+                return val
             }
         }
 
         return nil
+    }
+
+    private func parseNormalizedPrice(_ raw: String) -> Double? {
+        var cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        cleaned = cleaned.replacingOccurrences(of: #"\s*[.,]\s*"#, with: ".", options: .regularExpression)
+        if let spaceRegex = try? NSRegularExpression(pattern: #"^(\d{1,4})\s+(\d{2})$"#) {
+            let r = NSRange(cleaned.startIndex..<cleaned.endIndex, in: cleaned)
+            cleaned = spaceRegex.stringByReplacingMatches(in: cleaned, options: [], range: r, withTemplate: "$1.$2")
+        }
+        guard let val = Double(cleaned), val >= 4.5, val <= 1500.0 else { return nil }
+        return val
     }
 
     // MARK: - Extração Universal dos Trechos (Busca + Viagem)
@@ -178,10 +174,9 @@ final class RideParser {
         var foundLegs: [RideLeg] = []
         var occupiedRanges: [NSRange] = []
 
-        // Padrão A: Tempo antes de Distância
-        // Aceita frases intermediárias da Uber como:
-        // "4 min (1,2 km)", "4 min até você • 1,2 km", "15 min de viagem (7,8 km)", "3 min (850 m)"
-        let minFirstPattern = #"(?:(\d+)\s*h(?:oras?)?\s*)?(\d+)\s*(?:(?:m|rn)in(?:utos?)?\.?)(?:[^\d\r\n]{0,28}?)(?:\(\s*|[•·\-–|]\s*|\s+)(\d+(?:[.,]\d+)?)\s*(k[mr]n?|m)\b\s*\)?"#
+        // Padrão A: Tempo antes de Distância (suporta quebra de linha antes de "(0,4 km)" gerada pelo Vision!)
+        // Aceita: "4 min (1,2 km)", "4 min\n(1,2 km)", "4 min até você\n(1,2 km)", "15 min de viagem • 7,8 km", "3 min (850 m)"
+        let minFirstPattern = #"(?:(\d+)\s*h(?:oras?)?\s*)?(\d+)\s*(?:(?:m|rn)in(?:utos?)?\.?)(?:[^\d\r\n]{0,28}?)\s*(?:[\(\[•·\-–|]\s*)?(\d+(?:[.,]\d+)?)\s*(k[mr]n?|m)\b\s*[\)\]]?"#
 
         if let regexA = try? NSRegularExpression(pattern: minFirstPattern, options: [.caseInsensitive]) {
             let fullNSRange = NSRange(text.startIndex..<text.endIndex, in: text)
@@ -208,9 +203,9 @@ final class RideParser {
             }
         }
 
-        // Padrão B: Distância antes de Tempo
-        // Aceita: "8,5 km • 22 min", "1,2 km de distância (4 min)", "8.5 km • Viagem de 22 min"
-        let kmFirstPattern = #"(\d+(?:[.,]\d+)?)\s*(k[mr]n?|m)\b(?:[^\d\r\n\/]{0,28}?)(?:\(\s*|[•·\-–|]\s*|\s+)(?:⏱️?\s*)?(?:(\d+)\s*h(?:oras?)?\s*)?(\d+)\s*(?:(?:m|rn)in(?:utos?)?\.?)\s*\)?"#
+        // Padrão B: Distância antes de Tempo (suporta quebra de linha antes de "(22 min)" gerada pelo Vision!)
+        // Aceita: "8,5 km • 22 min", "8,5 km\n(22 min)", "1,2 km de distância (4 min)", "8.5 km • Viagem de 22 min"
+        let kmFirstPattern = #"(\d+(?:[.,]\d+)?)\s*(k[mr]n?|m)\b(?:[^\d\r\n\/]{0,28}?)\s*(?:[\(\[•·\-–|]\s*)?(?:⏱️?\s*)?(?:(\d+)\s*h(?:oras?)?\s*)?(\d+)\s*(?:(?:m|rn)in(?:utos?)?\.?)\s*[\)\]]?"#
 
         if let regexB = try? NSRegularExpression(pattern: kmFirstPattern, options: [.caseInsensitive]) {
             let fullNSRange = NSRange(text.startIndex..<text.endIndex, in: text)

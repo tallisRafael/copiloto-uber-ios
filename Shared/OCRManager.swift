@@ -138,18 +138,9 @@ final class OCRManager {
                         return true
                     }
                     
-                    // ORDENAÇÃO TOP-TO-BOTTOM, LEFT-TO-RIGHT (CRÍTICO):
-                    // O Vision não garante ordem visual. No sistema normalizado do Vision, Y=1 é topo e Y=0 é base.
-                    // Ordenar garante que a 1ª perna seja sempre Busca (embarque) e a 2ª seja sempre Viagem (destino).
-                    let sortedObservations = nonPiPObservations.sorted { lhs, rhs in
-                        let yDiff = lhs.boundingBox.midY - rhs.boundingBox.midY
-                        if abs(yDiff) > 0.018 {
-                            return lhs.boundingBox.midY > rhs.boundingBox.midY
-                        }
-                        return lhs.boundingBox.minX < rhs.boundingBox.minX
-                    }
-                    
-                    let recognizedLines = sortedObservations.compactMap { observation in
+                    // Mantém a ordem nativa de blocos visuais do Vision (igual ao commit 12c035d que funcionava no iPhone),
+                    // evitando que badges laterais (ex: "Exclusivo") entrem no meio entre o "R$" pequeno e o preço "12,91"!
+                    let recognizedLines = nonPiPObservations.compactMap { observation in
                         observation.topCandidates(1).first?.string
                     }
                     
@@ -175,13 +166,14 @@ final class OCRManager {
                     }
                 }
 
-                // .accurate garante leitura fiel de vírgulas, R$, parênteses e fontes pequenas da Uber
+                // Mesmos parâmetros comprovados do commit 12c035d:
+                // - .accurate + minimumTextHeight 0.018 mantém RAM abaixo do limite de 50 MB da BroadcastExtension
+                // - height 0.68 foca na área onde o card da Uber sobe e já ignora o PiP/notificações no topo da tela!
                 request.recognitionLevel = .accurate
                 request.usesLanguageCorrection = false
-                request.minimumTextHeight = 0.012
+                request.minimumTextHeight = 0.018
                 request.recognitionLanguages = ["pt-BR", "en-US"]
-                // Cobre 88% inferiores da tela (ignora apenas barra de status/notificações no extremo topo)
-                request.regionOfInterest = CGRect(x: 0.0, y: 0.0, width: 1.0, height: 0.88)
+                request.regionOfInterest = CGRect(x: 0.0, y: 0.0, width: 1.0, height: 0.68)
                 
                 let requestHandler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, orientation: .up, options: [:])
                 do {

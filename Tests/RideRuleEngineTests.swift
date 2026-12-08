@@ -260,5 +260,25 @@ final class RideEvaluatorTests: XCTestCase {
         XCTAssertEqual(d2.valorTotal, 18.40, accuracy: 0.01)
         XCTAssertEqual(d2.kmTotal, 10.0, accuracy: 0.01)
         XCTAssertEqual(d2.tempoTotalMin, 20.0, accuracy: 0.01)
+
+        // Caso 3 (CRÍTICO DO VISION NO IPHONE): "R$" em linha separada de "12,91" E "2 min" em linha separada de "(0,4 km)"
+        let visionMultiline = """
+        UberX
+        R$
+        12,91
+        4,97 (254)
+        Verificado
+        2 min
+        (0,4 km)
+        Av. Maringá, Jardim Verão
+        9 minutos
+        (3,3 km)
+        Avenida João de Barro
+        """
+        let d3 = try! XCTUnwrap(parser.parse(visionMultiline))
+        XCTAssertEqual(d3.valorTotal, 12.91, accuracy: 0.01)
+        XCTAssertEqual(d3.kmBusca, 0.4, accuracy: 0.01)
+        XCTAssertEqual(d3.kmViagem, 3.3, accuracy: 0.01)
+        XCTAssertEqual(d3.tempoTotalMin, 11.0, accuracy: 0.01)
     }
 }
